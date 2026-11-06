@@ -14,6 +14,7 @@ const REVIEWER_GROUPS_CACHE_TTL_MS = 5 * 60 * 1000;
 const GROUP_MEMBER_IDS_CACHE_TTL_MS = 5 * 60 * 1000;
 const reviewerGroupsCache = new Map();
 const groupMemberIdsCache = new Map();
+const groupMemberUsernamesCache = new Map();
 const commitTimestampCache = new Map();
 const pushTimestampCache = new Map();
 
@@ -1276,92 +1277,480 @@ function isIdentityUser(identity) {
 }
 
 /**
- * User id всех участников выбранных reviewer-групп (ExpandedDown через Identities API).
+ * User id всех участников reviewer-группы (ExpandedDown через Identities API).
  *
  * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {string} groupId
  * @returns {Promise<Set<string>>}
  */
-export async function resolveConfiguredGroupMemberIds(config) {
-  const groupIds = normalizeConfiguredGroupIds(config);
+async function resolveGroupMemberIds(config, groupId) {
+  const id = normalizePlainText(groupId);
 
-  if (groupIds.length === 0) {
+  if (!id) {
     return new Set();
   }
 
-  const cacheKey = groupMemberIdsCacheKey(config, groupIds);
+  const cacheKey = groupMemberIdsCacheKey(config, [id]);
   const cached = groupMemberIdsCache.get(cacheKey);
 
   if (cached && Date.now() - cached.updatedAt <= GROUP_MEMBER_IDS_CACHE_TTL_MS) {
     return cached.memberIds;
   }
 
-  const memberIds = new Set();
-
-  for (const groupId of groupIds) {
-    try {
-      const query = new URLSearchParams({
-        identityIds: groupId,
-        queryMembership: "ExpandedDown",
-        "api-version": resolveApiVersion(config),
-      });
-      const data = await adoFetchIdentitiesApi(config, query);
-      const identities = Array.isArray(data?.value) ? data.value : [];
-      let foundUsers = false;
-
-      for (const identity of identities) {
-        if (!isIdentityUser(identity)) {
-          continue;
-        }
-
-        const id = normalizePlainText(identity?.id);
-
-        if (id) {
-          memberIds.add(id);
-          foundUsers = true;
-        }
-      }
-
-      if (foundUsers) {
-        continue;
-      }
-
-      const groupIdentity = identities.find(
-        (identity) => normalizePlainText(identity?.id) === groupId,
-      );
-      const nestedMemberIds = [
-        ...(Array.isArray(groupIdentity?.memberIds) ? groupIdentity.memberIds : []),
-        ...(Array.isArray(groupIdentity?.members) ? groupIdentity.members : [])
-          .flatMap((entry) => getDescriptorCandidates(entry)),
-      ]
-        .map((value) => normalizePlainText(value))
-        .filter(Boolean);
-
-      if (nestedMemberIds.length === 0) {
-        continue;
-      }
-
-      const resolvedMembers = await resolveIdentityDescriptors(config, nestedMemberIds);
-
-      for (const identity of resolvedMembers) {
-        if (!isIdentityUser(identity)) {
-          continue;
-        }
-
-        const id = normalizePlainText(identity?.id);
-
-        if (id) {
-          memberIds.add(id);
-        }
-      }
-    } catch (error) {
-      logAdoError(`resolveConfiguredGroupMemberIds ${groupId}`, error);
-    }
-  }
+  const memberIds = await fetchGroupMemberIds(config, id);
 
   groupMemberIdsCache.set(cacheKey, {
     memberIds,
     updatedAt: Date.now(),
   });
+
+  return memberIds;
+}
+
+/**
+ * Участники одной группы: если в ответе Identities API есть пользователи — берём их,
+ * иначе раскрываем вложенных членов группы дескрипторами.
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {string} groupId
+ * @returns {Promise<Set<string>>}
+ */
+async function fetchGroupMemberIds(config, groupId) {
+  const memberIds = new Set();
+
+  try {
+    const query = new URLSearchParams({
+      identityIds: groupId,
+      queryMembership: "ExpandedDown",
+      "api-version": resolveApiVersion(config),
+    });
+    const data = await adoFetchIdentitiesApi(config, query);
+    const identities = Array.isArray(data?.value) ? data.value : [];
+    let foundUsers = false;
+
+    for (const identity of identities) {
+      if (!isIdentityUser(identity)) {
+        continue;
+      }
+
+      const identityId = normalizePlainText(identity?.id);
+
+      if (identityId) {
+        memberIds.add(identityId);
+        foundUsers = true;
+      }
+    }
+
+    if (foundUsers) {
+      return memberIds;
+    }
+
+    const groupIdentity = identities.find(
+      (identity) => normalizePlainText(identity?.id) === groupId,
+    );
+    const nestedMemberIds = [
+      ...(Array.isArray(groupIdentity?.memberIds) ? groupIdentity.memberIds : []),
+      ...(Array.isArray(groupIdentity?.members) ? groupIdentity.members : [])
+        .flatMap((entry) => getDescriptorCandidates(entry)),
+    ]
+      .map((value) => normalizePlainText(value))
+      .filter(Boolean);
+
+    if (nestedMemberIds.length === 0) {
+      return memberIds;
+    }
+
+    const resolvedMembers = await resolveIdentityDescriptors(config, nestedMemberIds);
+
+    for (const identity of resolvedMembers) {
+      if (!isIdentityUser(identity)) {
+        continue;
+      }
+
+      const identityId = normalizePlainText(identity?.id);
+
+      if (identityId) {
+        memberIds.add(identityId);
+      }
+    }
+  } catch (error) {
+    logAdoError(`fetchGroupMemberIds ${groupId}`, error);
+  }
+
+  return memberIds;
+}
+
+/**
+ * Ник Squadus из почты, AD-аккаунта (`KL\user`) или латинского ФИО.
+ * Домен и префикс до `\` срезаются, регистр нижний, запятые, пробелы и точки
+ * схлопываются в одну точку. Пустые и не-ASCII значения не подходят.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function normalizeSquadusUsername(value) {
+  if (typeof value !== "string") {
+    return "";
+  }
+
+  let username = value.trim();
+
+  if (!username || username === "null") {
+    return "";
+  }
+
+  const at = username.indexOf("@");
+
+  if (at >= 0) {
+    username = username.slice(0, at);
+  }
+
+  const slash = username.indexOf("\\");
+
+  if (slash >= 0) {
+    username = username.slice(slash + 1);
+  }
+
+  username = username
+    .toLowerCase()
+    .replace(/,/g, " ")
+    .replace(/[. ]+/g, ".")
+    .replace(/^\./, "")
+    .replace(/\.$/, "");
+
+  if (!username || /[^\x20-\x7E]/.test(username)) {
+    return "";
+  }
+
+  return username;
+}
+
+/**
+ * @param {any} identity
+ * @param {string} key
+ */
+function readIdentityField(identity, key) {
+  const fromProperties = getIdentityProperty(identity, key);
+
+  if (fromProperties) {
+    return fromProperties;
+  }
+
+  const raw = identity?.properties?.[key];
+
+  return typeof raw === "string" ? normalizePlainText(raw) : "";
+}
+
+/**
+ * @param {any} identity
+ * @returns {string}
+ */
+function imUsernameFromIdentity(identity) {
+  const mailAndAccount = [
+    readIdentityField(identity, "Mail"),
+    readIdentityField(identity, "MailAddress"),
+    identity?.mail,
+    identity?.mailAddress,
+    identity?.Mail,
+    identity?.MailAddress,
+    identity?.signInAddress,
+    identity?.uniqueName,
+    identity?.UniqueName,
+    readIdentityField(identity, "Account"),
+    identity?.accountName,
+    identity?.AccountName,
+    identity?.samAccountName,
+  ];
+
+  for (const candidate of mailAndAccount) {
+    const username = normalizeSquadusUsername(candidate);
+
+    if (username) {
+      return username;
+    }
+  }
+
+  const subHeader = firstNonEmpty(identity?.SubHeader, identity?.subHeader);
+
+  if (subHeader && (subHeader.includes("@") || subHeader.includes("\\"))) {
+    const username = normalizeSquadusUsername(subHeader);
+
+    if (username) {
+      return username;
+    }
+  }
+
+  const names = [
+    identity?.displayName,
+    identity?.DisplayName,
+    identity?.providerDisplayName,
+    identity?.customDisplayName,
+    identity?.FriendlyDisplayName,
+    identity?.friendlyDisplayName,
+  ];
+
+  for (const candidate of names) {
+    const username = normalizeSquadusUsername(candidate);
+
+    if (username) {
+      return username;
+    }
+  }
+
+  return "";
+}
+
+/**
+ * Участник группы, которого можно упомянуть. Контейнеры и вложенные группы пропускаются.
+ *
+ * @param {any} identity
+ */
+function isGroupMemberUser(identity) {
+  if (!identity || typeof identity !== "object") {
+    return false;
+  }
+
+  const identityType = normalizePlainText(
+    identity.identityType ?? identity.IdentityType ?? identity.entityType ?? identity.EntityType,
+  ).toLowerCase();
+
+  if (
+    identityType === "group"
+    || identity.isContainer === true
+    || identity.IsContainer === true
+    || identity.IsWindowsGroup === true
+    || identity.isWindowsGroup === true
+    || identity.IsAadGroup === true
+    || identity.isAadGroup === true
+  ) {
+    return false;
+  }
+
+  const schemaClassName = firstNonEmpty(
+    getIdentityProperty(identity, "SchemaClassName"),
+    identity.schemaClassName,
+    identity.SchemaClassName,
+  );
+
+  if (schemaClassName) {
+    return schemaClassName === "User";
+  }
+
+  if (identityType) {
+    return identityType === "user";
+  }
+
+  return isIdentityUser(identity);
+}
+
+/**
+ * @param {any} data
+ * @returns {any[]}
+ */
+function extractIdentityList(data) {
+  if (Array.isArray(data)) {
+    return data;
+  }
+
+  if (!data || typeof data !== "object") {
+    return [];
+  }
+
+  for (const key of ["identities", "Identities", "value", "Value", "members", "Members", "__wrappedArray"]) {
+    if (Array.isArray(data[key])) {
+      return data[key];
+    }
+  }
+
+  return [];
+}
+
+/** Не тегаем в канале, даже если они состоят в reviewer-группе. */
+const EXCLUDED_GROUP_MEMBER_USERNAMES = new Set([
+  "pavel.vostrikov",
+  "alexey.goreminsky",
+]);
+
+/**
+ * @param {any[]} identities
+ * @param {string} groupId
+ * @returns {string[]}
+ */
+function usernamesFromIdentities(identities, groupId) {
+  const seen = new Set();
+  const usernames = [];
+
+  for (const identity of identities) {
+    if (!identity || typeof identity !== "object" || !isGroupMemberUser(identity)) {
+      continue;
+    }
+
+    const id = normalizePlainText(
+      identity.id ?? identity.Id ?? identity.TeamFoundationId ?? identity.teamFoundationId,
+    );
+
+    if (groupId && id === groupId) {
+      continue;
+    }
+
+    const username = imUsernameFromIdentity(identity);
+
+    if (!username || seen.has(username) || EXCLUDED_GROUP_MEMBER_USERNAMES.has(username)) {
+      continue;
+    }
+
+    seen.add(username);
+    usernames.push(username);
+  }
+
+  return usernames.sort((left, right) => compareNamesWithNumbers(left, right));
+}
+
+/**
+ * Участники группы через legacy Identity API, которым пользуется TFS UI.
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {string} groupId
+ */
+async function fetchReadGroupMembers(config, groupId) {
+  const project = encodeURIComponent(config.project.trim());
+  const query = new URLSearchParams({
+    __v: "5",
+    scope: groupId,
+    readMembers: "true",
+    "api-version": "6.0",
+  });
+
+  return adoFetch(config, `${project}/_api/_identity/ReadGroupMembers?${query.toString()}`);
+}
+
+/**
+ * Ники участников одной группы. Сначала `ReadGroupMembers`; если пользователей
+ * нет, те же id добираются через Identities API.
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {string} groupId
+ * @returns {Promise<string[]>}
+ */
+async function fetchGroupMemberUsernames(config, groupId) {
+  try {
+    const data = await fetchReadGroupMembers(config, groupId);
+    const identities = extractIdentityList(data);
+    const nestedMembers = identities.flatMap((identity) => {
+      const members = identity?.members ?? identity?.Members;
+      return Array.isArray(members) ? members : [];
+    });
+    const usernames = usernamesFromIdentities(
+      identities.length > 0 && nestedMembers.length > 0
+        ? [...identities, ...nestedMembers]
+        : identities,
+      groupId,
+    );
+
+    if (usernames.length > 0) {
+      return usernames;
+    }
+  } catch (error) {
+    logAdoError(`fetchReadGroupMembers ${groupId}`, error);
+  }
+
+  try {
+    const memberIds = await resolveGroupMemberIds(config, groupId);
+
+    if (memberIds.size === 0) {
+      return [];
+    }
+
+    const identities = await resolveIdentityDescriptors(config, [...memberIds]);
+    return usernamesFromIdentities(identities, groupId);
+  } catch (error) {
+    logAdoError(`fetchGroupMemberUsernames ${groupId}`, error);
+    return [];
+  }
+}
+
+/**
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {string} groupId
+ * @returns {Promise<string[]>}
+ */
+async function resolveGroupMemberUsernames(config, groupId) {
+  const id = normalizePlainText(groupId);
+
+  if (!id) {
+    return [];
+  }
+
+  const cacheKey = `${groupMemberIdsCacheKey(config, [id])}|usernames`;
+  const cached = groupMemberUsernamesCache.get(cacheKey);
+
+  if (cached && Date.now() - cached.updatedAt <= GROUP_MEMBER_IDS_CACHE_TTL_MS) {
+    return cached.usernames;
+  }
+
+  const usernames = await fetchGroupMemberUsernames(config, id);
+
+  groupMemberUsernamesCache.set(cacheKey, {
+    usernames,
+    updatedAt: Date.now(),
+  });
+
+  return usernames;
+}
+
+/**
+ * Ники Squadus участников каждой обязательной группы без апрува: `имя группы → логины`.
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {any} pullRequest
+ * @returns {Promise<Record<string, string[]>>}
+ */
+async function resolveReviewGroupMembers(config, pullRequest) {
+  const groups = listPendingReviewerGroups(pullRequest);
+  const entries = await Promise.all(groups.map(async (group) => [
+    group.name,
+    group.id ? await resolveGroupMemberUsernames(config, group.id) : [],
+  ]));
+
+  return Object.fromEntries(entries);
+}
+
+/**
+ * Участники каждой из групп: `Map<groupId, Set<userId>>`.
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {Iterable<string>|null|undefined} groupIds
+ * @returns {Promise<Map<string, Set<string>>>}
+ */
+export async function resolveGroupMemberIdsByGroupId(config, groupIds) {
+  const ids = [...new Set([...(groupIds ?? [])]
+    .map((groupId) => normalizePlainText(groupId))
+    .filter(Boolean))];
+  const entries = await Promise.all(
+    ids.map(async (groupId) => [groupId, await resolveGroupMemberIds(config, groupId)]),
+  );
+
+  return new Map(entries);
+}
+
+/**
+ * User id всех участников выбранных reviewer-групп (ExpandedDown через Identities API).
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @returns {Promise<Set<string>>}
+ */
+export async function resolveConfiguredGroupMemberIds(config) {
+  const memberIdsByGroupId = await resolveGroupMemberIdsByGroupId(
+    config,
+    normalizeConfiguredGroupIds(config),
+  );
+  const memberIds = new Set();
+
+  for (const groupMemberIds of memberIdsByGroupId.values()) {
+    for (const memberId of groupMemberIds) {
+      memberIds.add(memberId);
+    }
+  }
 
   return memberIds;
 }
@@ -1875,6 +2264,15 @@ async function attachImUsernames(config, people) {
  *     email: string,
  *     imUsername: string,
  *   }>,
+ *   waitingForAuthorReviewers: Array<{
+ *     id: string,
+ *     displayName: string,
+ *     uniqueName: string,
+ *     email: string,
+ *     imUsername: string,
+ *   }>,
+ *   reviewGroupCommentAt: Record<string, string>,
+ *   reviewGroupMembers: Record<string, string[]>,
  * }>}
  */
 export async function listPullRequestImReminders(config, pullRequestId, currentUserId) {
@@ -1884,30 +2282,79 @@ export async function listPullRequestImReminders(config, pullRequestId, currentU
     throw new Error("Не передан идентификатор pull request.");
   }
 
-  const threads = await fetchGitPullRequestThreads(
-    config,
-    config.project.trim(),
-    config.repositoryId.trim(),
-    prId,
-  );
+  const project = config.project.trim();
+  const repo = config.repositoryId.trim();
+  const [threads, pullRequest] = await Promise.all([
+    fetchGitPullRequestThreads(config, project, repo, prId),
+    fetchGitPullRequestById(config, project, repo, prId).catch((error) => {
+      logAdoError(`fetchGitPullRequestById ${prId}`, error);
+      return null;
+    }),
+  ]);
   const commenters = collectPullRequestCommentAuthors(threads, currentUserId);
   const activeCommentAuthors = collectActiveCommentAuthors(threads, currentUserId);
+  const waitingForAuthorReviewers = pullRequest
+    ? listWaitingForAuthorReviewers(pullRequest)
+    : null;
 
   try {
-    await attachImUsernames(config, [...commenters, ...activeCommentAuthors]);
+    await attachImUsernames(config, [
+      ...commenters,
+      ...activeCommentAuthors,
+      ...waitingForAuthorReviewers ?? [],
+    ]);
   } catch (error) {
     logAdoError(`attachImUsernames ${prId}`, error);
   }
 
   const byName = (left, right) => {
-    const nameOrder = left.displayName.localeCompare(right.displayName, "ru", { sensitivity: "base" });
+    const nameOrder = compareNamesWithNumbers(left.displayName, right.displayName);
     return nameOrder || left.id.localeCompare(right.id);
   };
+
+  const [reviewGroupCommentAt, reviewGroupMembers] = await Promise.all([
+    resolveReviewGroupCommentAt(config, pullRequest, threads),
+    resolveReviewGroupMembers(config, pullRequest),
+  ]);
 
   return {
     commenters: commenters.sort(byName),
     activeCommentAuthors: activeCommentAuthors.sort(byName),
+    ...(Array.isArray(waitingForAuthorReviewers) ? { waitingForAuthorReviewers } : {}),
+    reviewGroupCommentAt,
+    reviewGroupMembers,
   };
+}
+
+/**
+ * Последний комментарий участников каждой обязательной группы без апрува —
+ * момент, на котором для этой группы останавливается счётчик ожидания ревью.
+ * Группы без комментария в карте не попадают: их счётчик идёт с последнего пуша.
+ *
+ * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
+ * @param {any} pullRequest
+ * @param {Array<any>} threads
+ * @returns {Promise<Record<string, string>>}
+ */
+async function resolveReviewGroupCommentAt(config, pullRequest, threads) {
+  const groups = listPendingReviewerGroups(pullRequest);
+  const memberIdsByGroupId = await resolveGroupMemberIdsByGroupId(
+    config,
+    groups.map((group) => group.id),
+  );
+  /** @type {Record<string, string>} */
+  const commentAtByGroupName = {};
+
+  for (const group of groups) {
+    const memberIds = memberIdsByGroupId.get(group.id);
+    const commentAt = resolveLatestGroupMemberComment(threads, memberIds ?? new Set());
+
+    if (commentAt) {
+      commentAtByGroupName[group.name] = commentAt;
+    }
+  }
+
+  return commentAtByGroupName;
 }
 
 /**
@@ -2227,8 +2674,22 @@ function isLikelyReviewerGroup(group) {
 
 function sortIdentityGroups(groups) {
   return [...groups].sort((left, right) => {
-    const byName = left.name.localeCompare(right.name, "ru", { sensitivity: "base" });
+    const byName = compareNamesWithNumbers(left.name, right.name);
     return byName || left.id.localeCompare(right.id);
+  });
+}
+
+/**
+ * Сравнение названий с учётом чисел в них: `kaspersky_green_50` выше `kaspersky_green_100`.
+ *
+ * @param {string} left
+ * @param {string} right
+ * @returns {number}
+ */
+export function compareNamesWithNumbers(left, right) {
+  return String(left ?? "").localeCompare(String(right ?? ""), "ru", {
+    sensitivity: "base",
+    numeric: true,
   });
 }
 
@@ -2675,15 +3136,15 @@ function reviewerHasApprovedVote(reviewer) {
 }
 
 /**
- * Имена обязательных reviewer-групп на PR без финального апрува (vote < 5).
+ * Обязательные reviewer-группы на PR без финального апрува (vote < 5) с их id.
  * Опциональные группы (`isRequired !== true`) в черновик канала не попадают.
  *
  * @param {any} pullRequest
- * @returns {string[]}
+ * @returns {Array<{ id: string, name: string }>}
  */
-export function listPendingReviewerGroupNames(pullRequest) {
+export function listPendingReviewerGroups(pullRequest) {
   const reviewers = Array.isArray(pullRequest?.reviewers) ? pullRequest.reviewers : [];
-  const names = [];
+  const byName = new Map();
 
   for (const reviewer of reviewers) {
     if (
@@ -2696,14 +3157,30 @@ export function listPendingReviewerGroupNames(pullRequest) {
 
     const name = formatReviewerGroupName(reviewer);
 
-    if (name) {
-      names.push(name);
+    if (!name || byName.has(name)) {
+      continue;
     }
+
+    byName.set(name, {
+      id: normalizePlainText(reviewer?.id ?? reviewer?.Id),
+      name,
+    });
   }
 
-  return [...new Set(names)].sort((left, right) => {
-    return left.localeCompare(right, "ru", { sensitivity: "base" });
+  return [...byName.values()].sort((left, right) => {
+    return compareNamesWithNumbers(left.name, right.name);
   });
+}
+
+/**
+ * Имена обязательных reviewer-групп на PR без финального апрува (vote < 5).
+ * Опциональные группы (`isRequired !== true`) в черновик канала не попадают.
+ *
+ * @param {any} pullRequest
+ * @returns {string[]}
+ */
+export function listPendingReviewerGroupNames(pullRequest) {
+  return listPendingReviewerGroups(pullRequest).map((group) => group.name);
 }
 
 function formatReviewerGroupName(reviewer) {
@@ -2760,7 +3237,7 @@ export function listWaitingForAuthorReviewers(pullRequest) {
   }
 
   return [...byId.values()].sort((left, right) => {
-    const byName = left.displayName.localeCompare(right.displayName, "ru", { sensitivity: "base" });
+    const byName = compareNamesWithNumbers(left.displayName, right.displayName);
     return byName || left.id.localeCompare(right.id);
   });
 }

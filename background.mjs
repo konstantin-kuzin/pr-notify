@@ -25,6 +25,9 @@ import {
   sortPullRequestsOldestFirst,
 } from "./ado-api.mjs";
 import {
+  HEXA_UI_CONTRIBUTE_WEB_URL,
+} from "./im-chat.mjs";
+import {
   BADGE_STYLES,
   countWaitingPullRequests,
   getToolbarBadgeStyleKey,
@@ -37,12 +40,16 @@ const SYNC_BADGE_MESSAGE_TYPE = "sync-badge";
 const APPROVE_MESSAGE_TYPE = "approve-pull-request";
 const LOAD_MY_COMPLETED_MESSAGE_TYPE = "load-my-completed-pull-requests";
 const LOAD_PR_IM_REMINDERS_MESSAGE_TYPE = "load-pr-im-reminders";
+const FILL_IM_CONTRIBUTE_MESSAGE_TYPE = "fill-im-contribute-draft";
 const MY_COMPLETED_PAGE_SIZE = 10;
 const STORAGE_KEY = "prState";
 const UPDATE_STATE_KEY = "prUpdateState";
 const GITHUB_MANIFEST_URL = "https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/main/manifest.json";
 const APPROVE_REFRESH_TIMEOUT_MS = 15_000;
 const APPROVE_REFRESH_INTERVAL_MS = 2_000;
+const IM_COMPOSER_READY_TIMEOUT_MS = 90_000;
+const IM_COMPOSER_POLL_MS = 400;
+const IM_COMPOSER_SETTLE_MS = 500;
 
 const DEFAULT_STATE = {
   items: [],
@@ -158,6 +165,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     void loadPullRequestImReminders(message?.pullRequestId, message?.creatorId)
       .then((payload) => {
         sendResponse({ ok: true, ...payload });
+      })
+      .catch((error) => {
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+
+    return true;
+  }
+
+  if (message?.type === FILL_IM_CONTRIBUTE_MESSAGE_TYPE) {
+    void fillImContributeComposer(message?.text, message?.html)
+      .then((inserted) => {
+        sendResponse({ ok: true, inserted });
       })
       .catch((error) => {
         sendResponse({
@@ -288,7 +310,12 @@ async function refreshPullRequests(trigger) {
     );
 
     try {
-      await attachWaitingForAuthorImUsernames(config, myItems);
+      await attachWaitingForAuthorImUsernames(config, [
+        ...items,
+        ...waitingForAuthorItems,
+        ...approvedItems,
+        ...myItems,
+      ]);
     } catch (error) {
       logAdoError("attachWaitingForAuthorImUsernames", error);
     }
@@ -589,6 +616,187 @@ async function loadPullRequestImReminders(pullRequestId, creatorId) {
     || MY_TAB_CREATOR_OVERRIDE_ID
     || identity.id;
   return listPullRequestImReminders(config, normalizedPullRequestId, excludeUserId);
+}
+
+/**
+ * Открывает канал Hexa UI Contribute и вставляет черновик в композер.
+ * Ждёт, пока страница догрузится и поле ввода появится на экране.
+ * Сообщение не отправляется.
+ *
+ * @param {unknown} text
+ * @param {unknown} html
+ */
+async function fillImContributeComposer(text, html) {
+  const tabId = await openHexaUiContributeTab();
+  const htmlText = String(html ?? "");
+  const plainText = String(text ?? "");
+  const deadline = Date.now() + IM_COMPOSER_READY_TIMEOUT_MS;
+
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+
+    if (!tab) {
+      return false;
+    }
+
+    if (tab.status === "complete" && await isSquadusComposerReady(tabId)) {
+      await delay(IM_COMPOSER_SETTLE_MS);
+
+      const settledTab = await chrome.tabs.get(tabId).catch(() => null);
+
+      if (
+        settledTab?.status === "complete"
+        && await isSquadusComposerReady(tabId)
+        && await insertIntoSquadusComposer(tabId, htmlText, plainText)
+      ) {
+        return true;
+      }
+    }
+
+    await delay(IM_COMPOSER_POLL_MS);
+  }
+
+  return false;
+}
+
+async function openHexaUiContributeTab() {
+  const [existing] = await chrome.tabs.query({
+    url: `${HEXA_UI_CONTRIBUTE_WEB_URL}*`,
+  });
+
+  if (existing?.id) {
+    await chrome.tabs.update(existing.id, { active: true });
+
+    if (existing.windowId !== undefined) {
+      await chrome.windows.update(existing.windowId, { focused: true });
+    }
+
+    return existing.id;
+  }
+
+  const created = await chrome.tabs.create({ url: HEXA_UI_CONTRIBUTE_WEB_URL });
+
+  if (!created.id) {
+    throw new Error("Не удалось открыть канал Hexa UI Contribute.");
+  }
+
+  return created.id;
+}
+
+/**
+ * @param {number} tabId
+ */
+async function isSquadusComposerReady(tabId) {
+  try {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: isSquadusComposerMounted,
+    });
+
+    return injection?.result === true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+/**
+ * @param {number} tabId
+ * @param {string} html
+ * @param {string} plain
+ */
+async function insertIntoSquadusComposer(tabId, html, plain) {
+  try {
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: insertSquadusComposerDraft,
+      args: [html, plain],
+    });
+
+    return injection?.result === true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+/**
+ * Поле канала уже на экране и подключено к Lexical.
+ * Выполняется внутри вкладки.
+ */
+function isSquadusComposerMounted() {
+  if (document.readyState !== "complete") {
+    return false;
+  }
+
+  return [...document.querySelectorAll(".editor-wrapper_textarea")].some((editable) => {
+    if (!editable.__lexicalEditor) {
+      return false;
+    }
+
+    const box = editable.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  });
+}
+
+/**
+ * Вставляет HTML в композер Lexical на странице Squadus.
+ * Выполняется внутри вкладки, без доступа к модулям расширения.
+ *
+ * @param {string} html
+ * @param {string} plain
+ */
+function insertSquadusComposerDraft(html, plain) {
+  const wait = (ms) => new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+  return (async () => {
+    const editable = [...document.querySelectorAll(".editor-wrapper_textarea")].find((node) => {
+      if (!node.__lexicalEditor) {
+        return false;
+      }
+
+      const box = node.getBoundingClientRect();
+      return box.width > 0 && box.height > 0;
+    });
+
+    if (!editable?.__lexicalEditor) {
+      return false;
+    }
+
+    const plainText = String(plain ?? "");
+    const marker = (plainText.match(/\d{4,}/) ?? [
+      plainText.replace(/[[\]()*_`]/g, ""),
+    ])[0].replace(/\s+/g, " ").trim().slice(0, 24);
+    editable.focus();
+    editable.__lexicalEditor.focus?.();
+    await wait(80);
+    const selection = window.getSelection();
+
+    if (!selection) {
+      return false;
+    }
+
+    const range = document.createRange();
+    range.selectNodeContents(editable);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+
+    const data = new DataTransfer();
+    data.setData("text/html", html);
+    data.setData("text/plain", plain);
+    editable.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: data,
+    }));
+    await wait(200);
+
+    const visible = editable.innerText.replace(/\s+/g, " ").trim();
+    return marker ? visible.includes(marker) : visible.length > 0;
+  })();
 }
 
 function normalizePullRequestId(pullRequestId) {

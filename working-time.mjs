@@ -95,6 +95,32 @@ function addMoscowCalendarDays(year, month, day, days) {
   return getMoscowYmd(anchor);
 }
 
+/**
+ * Рабочее время человекочитаемо: `N мин`, `H ч M мин`, `H ч` (от 10 ч — без минут).
+ * Если времени нет (`null`, `undefined`, `NaN`) — пустая строка.
+ *
+ * @param {number|null|undefined} minutes
+ * @returns {string}
+ */
+export function formatWorkingElapsedMinutes(minutes) {
+  if (minutes === null || minutes === undefined || !Number.isFinite(minutes)) {
+    return "";
+  }
+
+  if (minutes < 60) {
+    return `${minutes} мин`;
+  }
+
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+
+  if (minutes >= 10 * 60) {
+    return `${hours} ч`;
+  }
+
+  return `${hours} ч ${restMinutes} мин`;
+}
+
 const BADGE_THRESHOLD_HOURS = {
   red: 16,
   orange: 8,
@@ -137,7 +163,7 @@ export function getWorkingTimeUrgency(minutes) {
  * @param {{ lastCommitAt?: string, publishedFromDraftAt?: string }} item
  * @returns {string}
  */
-function getReviewActivityAt(item) {
+export function getReviewActivityAt(item) {
   const commitAt = item?.lastCommitAt;
   const publishedAt = item?.publishedFromDraftAt;
   const commitTimestamp = Date.parse(commitAt ?? "");

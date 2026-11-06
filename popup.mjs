@@ -1,6 +1,7 @@
 import {
   BADGE_STYLES,
   countWaitingPullRequests,
+  formatWorkingElapsedMinutes,
   getItemWorkingTimeFrom,
   getItemWorkingTimeUrgency,
   getToolbarBadgeStyleKey,
@@ -13,7 +14,6 @@ import {
   buildImReminderDraft,
   HEXA_UI_CONTRIBUTE_LABEL,
   openImDesktopChat,
-  openImHexaUiContributeChannel,
 } from "./im-chat.mjs";
 
 const STORAGE_KEY = "prState";
@@ -25,6 +25,7 @@ const SYNC_BADGE_MESSAGE_TYPE = "sync-badge";
 const APPROVE_MESSAGE_TYPE = "approve-pull-request";
 const LOAD_MY_COMPLETED_MESSAGE_TYPE = "load-my-completed-pull-requests";
 const LOAD_PR_IM_REMINDERS_MESSAGE_TYPE = "load-pr-im-reminders";
+const FILL_IM_CONTRIBUTE_MESSAGE_TYPE = "fill-im-contribute-draft";
 const MY_COMPLETED_PAGE_SIZE = 20;
 const TAB_REVIEW = "review";
 const TAB_MY = "my";
@@ -93,7 +94,7 @@ let myCompletedHasMore = false;
 let myCompletedLoaded = false;
 let isLoadingMyCompleted = false;
 let myCompletedError = "";
-/** @type {Map<string, { status: "loading" | "ready" | "error", commenters?: Array<{ id: string, displayName: string, imUsername: string }>, activeCommentAuthors?: Array<{ id: string, displayName: string, imUsername: string }>, error?: string }>} */
+/** @type {Map<string, { status: "loading" | "ready" | "error", commenters?: Array<{ id: string, displayName: string, imUsername: string }>, activeCommentAuthors?: Array<{ id: string, displayName: string, imUsername: string }>, waitingForAuthorReviewers?: Array<{ id: string, displayName: string, imUsername: string }>, reviewGroupCommentAt?: Record<string, string>, reviewGroupMembers?: Record<string, string[]>, error?: string }>} */
 const imRemindersByPrId = new Map();
 /** @type {Map<string, Promise<void>>} */
 const imRemindersPromises = new Map();
@@ -1110,9 +1111,75 @@ const IM_ICON_SVG = `<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"
 </svg>`;
 
 /**
+ * Синхронная запись text/html и text/plain. Async Clipboard API в popup
+ * не успевает завершиться: вкладка канала закрывает окно раньше записи.
+ *
+ * @param {string} html
  * @param {string} text
  */
-async function copyTextToClipboard(text) {
+function copyHtmlAndText(html, text) {
+  const holder = document.createElement("div");
+  holder.textContent = text;
+  holder.style.position = "fixed";
+  holder.style.left = "-9999px";
+  document.body.append(holder);
+
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(holder);
+  selection.removeAllRanges();
+  selection.addRange(range);
+
+  let wrote = false;
+  const onCopy = (event) => {
+    if (!event.clipboardData) {
+      return;
+    }
+
+    event.clipboardData.setData("text/html", html);
+    event.clipboardData.setData("text/plain", text);
+    event.preventDefault();
+    wrote = true;
+  };
+
+  document.addEventListener("copy", onCopy);
+  let copied = false;
+
+  try {
+    copied = document.execCommand("copy");
+  } catch (_error) {
+    copied = false;
+  }
+
+  document.removeEventListener("copy", onCopy);
+  selection.removeAllRanges();
+  holder.remove();
+  return copied && wrote;
+}
+
+/**
+ * @param {string} text
+ * @param {string} [html]
+ */
+async function copyTextToClipboard(text, html) {
+  if (html && copyHtmlAndText(html, text)) {
+    return true;
+  }
+
+  if (html && typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/plain": new Blob([text], { type: "text/plain" }),
+          "text/html": new Blob([html], { type: "text/html" }),
+        }),
+      ]);
+      return true;
+    } catch (_error) {
+      // Ниже — обычный текст, пока окно popup ещё открыто.
+    }
+  }
+
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -1263,10 +1330,10 @@ function createImContributeChip(item) {
   chip.className = "popup__im-chip";
   chip.type = "button";
   chip.textContent = HEXA_UI_CONTRIBUTE_LABEL;
-  chip.setAttribute("aria-label", `Открыть канал ${HEXA_UI_CONTRIBUTE_LABEL} в Squadus`);
+  chip.setAttribute("aria-label", `Открыть канал ${HEXA_UI_CONTRIBUTE_LABEL} в веб-версии Squadus`);
   chip.setAttribute(
     "title",
-    `Открыть канал ${HEXA_UI_CONTRIBUTE_LABEL}. Текст уже в буфере — вставьте в чат`,
+    `Открыть канал ${HEXA_UI_CONTRIBUTE_LABEL} и вставить черновик в поле. Сообщение само не отправится`,
   );
   chip.addEventListener("click", (event) => {
     event.preventDefault();
@@ -1316,9 +1383,8 @@ function createImCommenterChip(item, commenter) {
  */
 async function openImReminderChat(item, username) {
   const draft = buildImReminderDraft(item);
-  const copied = copyTextToClipboard(draft.text);
+  await copyTextToClipboard(draft.text);
   openImDesktopChat(username);
-  await copied;
 }
 
 /**
@@ -1331,10 +1397,25 @@ async function openImContributeChat(item) {
     activeCommentAuthors: Array.isArray(cached?.activeCommentAuthors)
       ? cached.activeCommentAuthors
       : [],
+    commenters: Array.isArray(cached?.commenters) ? cached.commenters : [],
+    waitingForAuthorReviewers: Array.isArray(cached?.waitingForAuthorReviewers)
+      ? cached.waitingForAuthorReviewers
+      : undefined,
+    reviewGroupCommentAt: cached?.reviewGroupCommentAt,
+    reviewGroupMembers: cached?.reviewGroupMembers,
+    checkedAt: currentState.lastCheckedAt,
   });
-  const copied = copyTextToClipboard(draft.text);
-  openImHexaUiContributeChannel();
-  await copied;
+  await copyTextToClipboard(draft.text, draft.html);
+
+  try {
+    await chrome.runtime.sendMessage({
+      type: FILL_IM_CONTRIBUTE_MESSAGE_TYPE,
+      text: draft.text,
+      html: draft.html,
+    });
+  } catch (_error) {
+    // Вкладка канала забирает фокус, и popup может закрыться раньше ответа.
+  }
 }
 
 /**
@@ -1382,6 +1463,18 @@ async function ensureImRemindersLoaded(item, onUpdate) {
           activeCommentAuthors: Array.isArray(response.activeCommentAuthors)
             ? response.activeCommentAuthors
             : [],
+          waitingForAuthorReviewers: Array.isArray(response.waitingForAuthorReviewers)
+            ? response.waitingForAuthorReviewers
+            : [],
+          reviewGroupCommentAt: response.reviewGroupCommentAt
+            && typeof response.reviewGroupCommentAt === "object"
+            ? response.reviewGroupCommentAt
+            : {},
+          reviewGroupMembers: response.reviewGroupMembers
+            && typeof response.reviewGroupMembers === "object"
+            && !Array.isArray(response.reviewGroupMembers)
+            ? response.reviewGroupMembers
+            : {},
         });
       } catch (error) {
         imRemindersByPrId.set(id, {
@@ -1640,24 +1733,7 @@ function fillAuthorMetaParagraph(el, item, checkedAt, timeUrgency, options = {})
 }
 
 function formatElapsedSince(createdAt, checkedAt) {
-  const totalMinutes = getWorkingElapsedMinutes(createdAt, checkedAt);
-
-  if (totalMinutes === null) {
-    return "";
-  }
-
-  if (totalMinutes < 60) {
-    return `${totalMinutes} мин`;
-  }
-
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-
-  if (totalMinutes >= 10 * 60) {
-    return `${hours} ч`;
-  }
-
-  return `${hours} ч ${minutes} мин`;
+  return formatWorkingElapsedMinutes(getWorkingElapsedMinutes(createdAt, checkedAt));
 }
 
 function applyCountBadgeStyle(urgency) {

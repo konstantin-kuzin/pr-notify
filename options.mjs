@@ -4,7 +4,7 @@ import {
   loadAdoConfig,
   validateAdoConfig,
 } from "./ado-config.mjs";
-import { searchReviewerGroupsByName } from "./ado-api.mjs";
+import { compareNamesWithNumbers, searchReviewerGroupsByName } from "./ado-api.mjs";
 
 /** Interval in milliseconds (10 minutes default) */
 const DEFAULT_REFRESH_INTERVAL = 600000; // 10 minutes * 60 seconds * 1000 ms
@@ -175,16 +175,17 @@ async function removeRememberedGroup(id) {
  */
 function renderRememberedGroups(config) {
   groupsList.textContent = "";
-  const ids = config.selectedGroupIds ?? [];
   const labels = config.selectedGroupLabels ?? {};
+  const ids = (config.selectedGroupIds ?? [])
+    .map((rawId) => String(rawId ?? "").trim())
+    .filter(Boolean)
+    .sort((left, right) => {
+      const leftLabel = String(labels[left] ?? "").trim() || left;
+      const rightLabel = String(labels[right] ?? "").trim() || right;
+      return compareNamesWithNumbers(leftLabel, rightLabel) || left.localeCompare(right);
+    });
 
-  for (const rawId of ids) {
-    const id = String(rawId ?? "").trim();
-
-    if (!id) {
-      continue;
-    }
-
+  for (const id of ids) {
     groupsList.append(createRememberedRow(id, labels));
   }
 }

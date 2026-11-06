@@ -7,11 +7,13 @@
   "permissions": [
     "alarms",
     "storage",
-    "notifications"
+    "notifications",
+    "scripting"
   ],
   "host_permissions": [
     "https://hqrndtfs.avp.ru/*",
-    "https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/*"
+    "https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/*",
+    "https://im.kaspersky.com/*"
   ],
   "optional_host_permissions": [
     "https://dev.azure.com/*"

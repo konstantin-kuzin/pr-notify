@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Инструкции для ИИ-агентов, работающих с репозиторием **PR Notify** — Chrome-расширением (Manifest V3), которое показывает pull request'ы в Azure DevOps: на вкладке **Review** — PR на ревью, Waiting for the author и ниже уже одобренные (APPROVED), на вкладке **My PRs** — собственные активные (включая черновики) и Complete PR; в списках — Policies и конфликты слияния.
+Инструкции для ИИ-агентов, работающих с репозиторием **PR Notify** — Chrome-расширением (Manifest V3), которое показывает pull request'ы в Azure DevOps: на вкладке **Review** — PR на ревью, ниже группы WAITING FOR AUTHOR → NO CHANGES → APPROVED; на вкладке **My PRs** — собственные активные (включая черновики) и ниже Complete PR с пагинацией «Show more»; в списках — Policies (Required + Optional) и конфликты слияния.
 
 Подробное описание поведения и полей данных: [`docs/documentation.md`](docs/documentation.md). Краткий обзор для людей: [`README.md`](README.md).
 
@@ -61,18 +61,18 @@ done
 | [`background.mjs`](background.mjs) | Service worker: alarms, storage, badge, уведомления, оркестрация API, approve |
 | [`ado-api.mjs`](ado-api.mjs) | HTTP к Azure DevOps REST (`_apis/...`), фильтрация PR, маппинг в модель UI, комментаторы для IM |
 | [`ado-config.mjs`](ado-config.mjs) | Ключ `adoConfig`, дефолты, валидация, нормализация |
-| [`working-time.mjs`](working-time.mjs) | Рабочие часы (пн–пт, 10:00–18:00 МСК), пороги срочности, стили badge |
+| [`working-time.mjs`](working-time.mjs) | Рабочие часы (пн–пт, 10:00–18:00 МСК), пороги срочности, стили badge, формат времени (`N мин` / `H ч M мин` / `H ч`) |
 | [`options.html`](options.html) / [`options.css`](options.css) / [`options.mjs`](options.mjs) | Страница настроек подключения и reviewer-групп |
 | [`popup.html`](popup.html) / [`popup.css`](popup.css) / [`popup.mjs`](popup.mjs) | Popup со списком PR, markdown-описания, Approve, напоминание в IM |
-| [`im-chat.mjs`](im-chat.mjs) | Черновик напоминания и deep link в десктопный Squadus |
-| [`icons/`](icons/) | Иконки toolbar: default / green / orange / red / error (16 и 32 px) |
+| [`im-chat.mjs`](im-chat.mjs) | Черновик напоминания, веб-канал Hexa UI Contribute и deep link лички в десктопный Squadus (формат рабочего времени берёт из `working-time.mjs`) |
+| [`icons/`](icons/) | Иконки toolbar: default / green / orange / red / error (16 и 32 px), плюс `storybook.svg` |
 | [`docs/documentation.md`](docs/documentation.md) | Полная справка по поведению, storage, API |
 
 ### Ключи `chrome.storage.local`
 
 - **`adoConfig`** — подключение к ADO (см. [`ado-config.mjs`](ado-config.mjs)).
-- **`prState`** — списки PR (Review: `items`, `waitingForAuthorItems` и `approvedItems` / My PRs: `myItems`), ошибки, метки времени обновления.
-- **`prUpdateState`** — результат проверки новой версии на GitHub.
+- **`prState`** — Review: `items` (popup делит их на «ожидающие ревью» и **NO CHANGES** по `hasUpdatesAfterLastGroupComment`), `waitingForAuthorItems`, `approvedItems`; My PRs: `myItems`; счётчики `count` / `myCount`, `previousItemIds` (новые PR для уведомления), метки `lastCheckedAt` / `lastSuccessAt` / `lastTrigger` и `lastError`. Complete PR **не хранятся** — приходят в ответ на `load-my-completed-pull-requests`.
+- **`prUpdateState`** — проверка новой версии на GitHub: `localVersion`, `latestVersion`, `hasUpdate`, `checkedAt`, `error`.
 
 ### Поток данных
 
@@ -94,14 +94,16 @@ options.mjs → adoConfig в storage → background (onChanged) → refresh PR
 
 ## Важная бизнес-логика (куда смотреть)
 
-- **Отбор PR:** [`ado-api.mjs`](ado-api.mjs) — `filterPullRequestsForExtension` (ожидающие + Waiting for the author + одобренные), `getExtensionReviewerContext`, `filterMyPullRequests`, `listCompletedPullRequestsByCreator`.
+- **Отбор PR:** [`ado-api.mjs`](ado-api.mjs) — `filterPullRequestsForExtension` (ожидающие + Waiting for the author + одобренные; черновики на Review отсекаются), `getExtensionReviewerContext`, `filterMyPullRequests`, `listCompletedPullRequestsByCreator`, `MY_TAB_CREATOR_OVERRIDE_ID` (QA-переопределение автора вкладки My PRs, по умолчанию `null`).
 - **Обогащение PR** (commits, group comments, Policies, conflicts, `updatedAt`): `attachPullRequestLastCommitTimes`, `attachPullRequestBlockingReasons`, `attachPullRequestConflictInfo`, `mapPullRequestToItem`.
-- **Рабочее время и срочность:** [`working-time.mjs`](working-time.mjs) — пороги 6 / 8 / 16 рабочих часов; точка отсчёта — более позднее из `publishedFromDraftAt` и `lastCommitAt` (иначе `createdAt`), с учётом комментариев группы; сортировка «ожидающие ревью» выше.
-- **Approve (vote: 10):** сообщение `approve-pull-request` в [`background.mjs`](background.mjs), REST в `ado-api.mjs`.
-- **Complete на My PRs PRs:** сообщение `load-my-completed-pull-requests` в [`background.mjs`](background.mjs) / [`popup.mjs`](popup.mjs).
-- **Напоминание в IM:** сообщение `load-pr-im-reminders` — треды PR, чипы имён; иконка на всех карточках Review и My PRs; первым чип канала Hexa UI Contribute (ссылка на PR, обязательные группы без апрува, `@логин (Status «Waiting for the author»)` и `@логин (Unresolved comments)`). Popup копирует черновик и открывает чат в десктопном Squadus (`squadus://…`, без вкладки браузера и без автоотправки).
+- **Рабочее время и срочность:** [`working-time.mjs`](working-time.mjs) — пороги 6 / 8 / 16 рабочих часов; точка отсчёта — более позднее из `publishedFromDraftAt` и `lastCommitAt` (иначе `createdAt`), с учётом комментариев группы; без новых пушей после комментария группы счётчик не идёт (NO CHANGES). Сортировка Review (`sortPullRequestsOldestFirst`): «ожидающие ревью» выше, старые по `updatedAt` выше; порядок групп в popup — ожидающие → WAITING FOR AUTHOR → NO CHANGES → APPROVED (`sortMyPullRequestsNewestFirst` — новые выше).
+- **Approve (vote: 10):** сообщение `approve-pull-request` в [`background.mjs`](background.mjs), REST — `setReviewerVoteApprove` в [`ado-api.mjs`](ado-api.mjs).
+- **Complete на вкладке My PRs:** сообщение `load-my-completed-pull-requests` в [`background.mjs`](background.mjs) / [`popup.mjs`](popup.mjs).
+- **Напоминание в IM:** сообщение `load-pr-im-reminders`, REST — `listPullRequestImReminders` и `attachWaitingForAuthorImUsernames` в [`ado-api.mjs`](ado-api.mjs) — треды PR, чипы имён, `reviewGroupCommentAt` (время последнего комментария участников каждой обязательной группы без апрува); иконка на всех карточках Review и My PRs; первым чип канала Hexa UI Contribute (ссылка на PR, ссылка на PR с полужирным названием, затем группы без апрува с флагом `:triangular_flag_on_post:`, тегами всех участников группы сразу после названия и временем в скобках, только если ожидание больше 5 рабочих часов, упоминания Waiting for the author и `@логин — unresolved comments` как теги Lexical в HTML буфера). Ники участников — `reviewGroupMembers` из `ReadGroupMembers` (почта, AD-аккаунт или латинское ФИО). Popup после загрузки страницы вставляет черновик в поле канала в браузере (`https://im.kaspersky.com/channel/hexa-ui-contribute`); личка — десктопный Squadus (`squadus://…`). Сообщение само не отправляется.
+- **Storybook-превью:** `shouldShowStorybookLink` / `createStorybookButton` в [`popup.mjs`](popup.mjs) — иконка открывает `https://storybook.s1.ksc-web.avp.ru/hexa-ui/<id PR>/`, скрыта при конфликтах слияния и просроченном `[OSMP] Storybook Hexa UI deploy for Review`.
+- **Счётчики, badge и уведомления:** badge toolbar считает только PR, ожидающие ревью (`countWaitingPullRequests`), иконка — по срочности; о новых PR (не было в `previousItemIds`) — `chrome.notifications`.
 - **Markdown в popup:** упрощённый парсер в [`popup.mjs`](popup.mjs) — не полноценный CommonMark.
-- **Периодическое обновление:** alarm каждые 10 мин (`CHECK_INTERVAL_MINUTES` в `background.mjs`).
+- **Обновление данных:** alarm каждые 10 мин (`CHECK_INTERVAL_MINUTES`), а также триггеры `install`, `startup`, сообщение `manual-refresh` и `onChanged` по `adoConfig`; проверка новой версии — `fetch` `manifest.json` с `raw.githubusercontent.com` (`prUpdateState`).
 
 При изменении поведения обновляйте [`docs/documentation.md`](docs/documentation.md) и при необходимости [`README.md`](README.md).
 
@@ -132,7 +134,7 @@ options.mjs → adoConfig в storage → background (onChanged) → refresh PR
 ## Безопасность и ограничения
 
 - **Авторизация:** по умолчанию `authMode: "session"` (куки браузера); PAT — через `adoConfig` в storage, без UI.
-- **`host_permissions`** в манифесте захардкожены под `hqrndtfs.avp.ru`; другой on-prem хост требует правки [`manifest.json`](manifest.json).
+- **`host_permissions`** в манифесте захардкожены: `https://hqrndtfs.avp.ru/*` (ADO) и `https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/*` (проверка новой версии); облако `dev.azure.com` — в `optional_host_permissions`. Другой on-prem хост требует правки [`manifest.json`](manifest.json).
 - **`apiVersion`** не редактируется в UI — дефолт в [`ado-config.mjs`](ado-config.mjs) (`6.0-preview` для on-prem; для `dev.azure.com` часто нужен `7.1`).
 - Один проект и один репозиторий из настроек — мульти-репо не поддерживается.
 - При ошибке API последний успешный список PR **сохраняется** в storage (не затирать без необходимости).
