@@ -295,8 +295,8 @@ PR без ожидания ревью **не участвуют** в расчё�
 
 ## Состояние обновления расширения (ключ `prUpdateState`)
 
-При **bootstrap** (установка, старт браузера, загрузка service worker) фон запрашивает  
-`https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/main/manifest.json` (таймаут 3 с, `cache: no-store`).
+При запуске, по таймеру и при ручном обновлении из popup расширение запрашивает
+`https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/main/manifest.json` (таймаут 15 с, `cache: no-store`).
 
 Поля в storage:
 
@@ -314,7 +314,7 @@ Popup читает `hasUpdate` и `latestVersion`, показывает чип *
 
 - Будильник Chrome: **каждые 10 минут** (`CHECK_INTERVAL_MINUTES`).
 - При **установке**, **старте браузера**, **загрузке service worker**, **смене `adoConfig`**, **ручном обновлении из popup**, после **успешного Approve** (с задержкой/опросом) — обновление списка PR по той же цепочке.
-- Проверка версии на GitHub — при bootstrap (не по alarm).
+- Проверка версии на GitHub — при установке, старте браузера, загрузке service worker, каждые 10 минут и при ручном обновлении из popup. Одновременные проверки используют один запрос. При ошибке сохраняется последняя известная версия GitHub, которую расширение сравнивает с текущей локальной версией.
 
 ## Popup ([`popup.mjs`](../popup.mjs), [`popup.css`](../popup.css))
 

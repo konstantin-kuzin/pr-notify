@@ -55,6 +55,7 @@ const APPROVE_REFRESH_INTERVAL_MS = 2_000;
 const IM_COMPOSER_READY_TIMEOUT_MS = 90_000;
 const IM_COMPOSER_POLL_MS = 400;
 const IM_COMPOSER_SETTLE_MS = 500;
+let updateCheck = null;
 let configRevision = 0;
 let refreshQueue = Promise.resolve();
 
@@ -98,6 +99,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     return;
   }
 
+  void checkForUpdates();
   void restoreBadgeFromState().then(() => refreshPullRequests("alarm"));
 });
 
@@ -141,6 +143,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === REFRESH_MESSAGE_TYPE) {
+    void checkForUpdates();
     void restoreBadgeFromState();
 
     void refreshPullRequests("manual")
@@ -448,11 +451,18 @@ async function saveState(state) {
   });
 }
 
-async function checkForUpdates() {
+function checkForUpdates() {
+  updateCheck ??= fetchUpdateState().finally(() => {
+    updateCheck = null;
+  });
+  return updateCheck;
+}
+
+async function fetchUpdateState() {
   const localVersion = chrome.runtime.getManifest().version;
   const checkedAt = new Date().toISOString();
   const abortController = new AbortController();
-  const timeoutId = setTimeout(() => abortController.abort(), 3000);
+  const timeoutId = setTimeout(() => abortController.abort(), 15_000);
 
   try {
     const response = await fetch(GITHUB_MANIFEST_URL, {
@@ -483,12 +493,14 @@ async function checkForUpdates() {
       },
     });
   } catch (error) {
+    const stored = await chrome.storage.local.get(UPDATE_STATE_KEY);
+    const latestVersion = stored[UPDATE_STATE_KEY]?.latestVersion || "";
     await chrome.storage.local.set({
       [UPDATE_STATE_KEY]: {
         checkedAt,
         localVersion,
-        latestVersion: "",
-        hasUpdate: false,
+        latestVersion,
+        hasUpdate: isRemoteVersionNewer(latestVersion, localVersion),
         error: error instanceof Error ? error.message : String(error),
       },
     });
