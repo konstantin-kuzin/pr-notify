@@ -10,9 +10,9 @@ const MAX_CONCURRENT_FETCHES = 4;
 let activeFetches = 0;
 const fetchWaiters = [];
 const IDENTITY_BATCH_SIZE = 40;
-const REVIEWER_GROUPS_CACHE_TTL_MS = 5 * 60 * 1000;
+const REVIEWER_GROUPS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const REVIEWER_GROUPS_CACHE_KEY = "prReviewerGroups";
 const GROUP_MEMBER_IDS_CACHE_TTL_MS = 5 * 60 * 1000;
-const reviewerGroupsCache = new Map();
 const groupMemberIdsCache = new Map();
 const groupMemberUsernamesCache = new Map();
 const commitTimestampCache = new Map();
@@ -283,7 +283,7 @@ async function listPullRequestsPage(config, criteria = {}) {
  * searchCriteria (см. Git REST API), без обхода всех активных PR репозитория.
  *
  * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
- * @param {{ reviewerId?: string | null, creatorId?: string | null }} [criteria]
+ * @param {{ reviewerId?: string | null, creatorId?: string | null, allowedIds?: Set<string> }} [criteria]
  */
 async function listActivePullRequests(config, criteria = {}) {
   const all = [];
@@ -298,7 +298,16 @@ async function listActivePullRequests(config, criteria = {}) {
       skip,
     });
 
-    all.push(...batch);
+    if (criteria.allowedIds) {
+      // Отбрасываем чужие PR сразу, но пагинацию считаем по исходной странице.
+      for (const pr of batch) {
+        if (pr?.reviewers?.some((reviewer) => criteria.allowedIds.has(reviewer?.id))) {
+          all.push(pr);
+        }
+      }
+    } else {
+      all.push(...batch);
+    }
 
     if (batch.length < PAGE_SIZE) {
       break;
@@ -329,7 +338,8 @@ function dedupePullRequestsById(pullRequests) {
 }
 
 /**
- * Активные PR, где указанные identities числятся ревьюерами. Запросы по ревьюерам идут параллельно, результат объединяется.
+ * В авторежиме проверяем ревьюеров на каждой странице PR, в ручном
+ * объединяем результаты параллельных запросов по отдельным ревьюерам.
  *
  * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
  * @param {string[]} reviewerIds
@@ -339,6 +349,11 @@ export async function listActivePullRequestsForAllowedReviewers(config, reviewer
 
   if (ids.length === 0) {
     return [];
+  }
+
+  if (config.reviewerGroupMode === "auto" && ids.length > 1) {
+    const active = await listActivePullRequests(config, { allowedIds: new Set(ids) });
+    return dedupePullRequestsById(active);
   }
 
   const batches = await Promise.all(
@@ -1734,25 +1749,40 @@ export async function resolveGroupMemberIdsByGroupId(config, groupIds) {
 }
 
 /**
- * User id всех участников выбранных reviewer-групп (ExpandedDown через Identities API).
+ * В авторежиме учитываем только группы, назначенные на конкретный PR.
+ * В ручном режиме по-прежнему учитываем комментарии всего выбранного списка.
  *
  * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
- * @returns {Promise<Set<string>>}
+ * @param {Array<any>} pullRequests
+ * @returns {Promise<Map<number|string, Set<string>>>}
  */
-export async function resolveConfiguredGroupMemberIds(config) {
-  const memberIdsByGroupId = await resolveGroupMemberIdsByGroupId(
-    config,
-    normalizeConfiguredGroupIds(config),
-  );
-  const memberIds = new Set();
+export async function resolveConfiguredGroupMemberIds(config, pullRequests) {
+  const selected = new Set(normalizeConfiguredGroupIds(config));
+  const groupIdsByPr = new Map();
+  const needed = new Set();
 
-  for (const groupMemberIds of memberIdsByGroupId.values()) {
-    for (const memberId of groupMemberIds) {
-      memberIds.add(memberId);
+  for (const pr of pullRequests) {
+    const ids = config.reviewerGroupMode === "auto"
+      ? (pr.reviewers ?? []).map((reviewer) => reviewer?.id).filter((id) => selected.has(id))
+      : selected;
+    groupIdsByPr.set(pr.pullRequestId, ids);
+    for (const id of ids) {
+      needed.add(id);
     }
   }
 
-  return memberIds;
+  const members = await resolveGroupMemberIdsByGroupId(config, needed);
+  const membersByPr = new Map();
+  for (const [prId, groupIds] of groupIdsByPr) {
+    const users = new Set();
+    for (const groupId of groupIds) {
+      for (const userId of members.get(groupId) ?? []) {
+        users.add(userId);
+      }
+    }
+    membersByPr.set(prId, users);
+  }
+  return membersByPr;
 }
 
 /**
@@ -1773,6 +1803,23 @@ async function fetchGitPullRequestThreads(config, project, repo, pullRequestId) 
   return Array.isArray(data?.value) ? data.value : [];
 }
 
+/** За одну проверку читаем треды один раз, даже если PR есть на обеих вкладках. */
+export async function loadPullRequestThreadsById(config, pullRequests) {
+  const unique = new Map(pullRequests.map((pr) => [String(pr.pullRequestId), pr]));
+  const threadsById = new Map();
+  await Promise.all([...unique].map(async ([id, pr]) => {
+    const project = pr.repository?.project?.id ?? pr.repository?.project?.name ?? config.project;
+    const repo = pr.repository?.id ?? pr.repository?.name ?? config.repositoryId;
+    try {
+      threadsById.set(id, await fetchGitPullRequestThreads(config, project, repo, id));
+    } catch (error) {
+      // Отсутствие ключа отличает сбой запроса от PR без комментариев.
+      logAdoError(`fetchGitPullRequestThreads ${id}`, error);
+    }
+  }));
+  return threadsById;
+}
+
 function isUserPullRequestComment(comment) {
   if (!comment || typeof comment !== "object" || comment.isDeleted === true) {
     return false;
@@ -1780,7 +1827,7 @@ function isUserPullRequestComment(comment) {
 
   const commentType = normalizePlainText(comment.commentType ?? comment.CommentType).toLowerCase();
 
-  if (commentType === "system") {
+  if (commentType === "system" || commentType === "3") {
     return false;
   }
 
@@ -2026,6 +2073,66 @@ function getCommentAuthor(comment) {
 function getCommentAuthorId(comment) {
   const author = getCommentAuthor(comment);
   return normalizePlainText(author?.id ?? author?.Id);
+}
+
+/** Учитываем ответы, но не правки. ID комментария сравниваем внутри его треда. */
+export function getCommentActivity(threads, previousIds, { currentUserId, memberIds, creatorId }) {
+  const commentIds = { ...previousIds };
+  let newComments = 0;
+  let preview = "";
+  let latestAt = "";
+  let firstReviewAt = "";
+  const myId = currentUserId.toLowerCase();
+
+  for (const thread of threads ?? []) {
+    if (thread?.isDeleted || !Array.isArray(thread?.comments)) {
+      continue;
+    }
+
+    const key = String(thread.id ?? thread.Id ?? 0);
+    for (const comment of thread.comments) {
+      if (!comment || comment.isDeleted) {
+        continue;
+      }
+
+      const authorId = getCommentAuthorId(comment);
+      const mine = authorId.toLowerCase() === myId;
+      const human = isUserPullRequestComment(comment);
+      if (mine || (authorId !== creatorId && memberIds?.has(authorId))) {
+        const vote = readAdoPropertyValue(thread, "CodeReviewVoteResult")
+          || readAdoPropertyValue(comment, "CodeReviewVoteResult");
+        if (human || [10, 5, -5, -10].includes(Number(vote))) {
+          const at = normalizeIsoDate(comment.publishedDate ?? comment.PublishedDate);
+          if (at && (!firstReviewAt || at < firstReviewAt)) {
+            firstReviewAt = at;
+          }
+        }
+      }
+
+      const id = Number(comment.id ?? comment.Id);
+      if (!human || mine || !Number.isSafeInteger(id) || id <= 0) {
+        continue;
+      }
+
+      if (previousIds && id > (previousIds[key] ?? 0)) {
+        newComments += 1;
+        const at = normalizeIsoDate(comment.publishedDate ?? comment.PublishedDate) ?? "";
+        if (at >= latestAt) {
+          latestAt = at;
+          const author = getCommentAuthor(comment);
+          const name = normalizePlainText(author.displayName ?? author.DisplayName);
+          const text = normalizePlainText(comment.content ?? comment.Content);
+          preview = [name, text].filter(Boolean).join(" — ");
+          if (preview.length > 160) {
+            preview = preview.slice(0, 159) + "…";
+          }
+        }
+      }
+      commentIds[key] = Math.max(commentIds[key] ?? 0, id);
+    }
+  }
+
+  return { commentIds: threads ? commentIds : previousIds, newComments, preview, firstReviewAt };
 }
 
 function extractEmailAddress(value) {
@@ -2363,18 +2470,15 @@ async function resolveReviewGroupCommentAt(config, pullRequest, threads) {
  *
  * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
  * @param {Array<any>} pullRequests
- * @param {Set<string>|Iterable<string>|null|undefined} [groupMemberIds]
- * @param {{ captureWaitingForAuthorVote?: boolean, currentUserId?: string }} [options]
+ * @param {Map<number|string, Set<string>>} [membersByPr]
+ * @param {{ captureWaitingForAuthorVote?: boolean, currentUserId?: string, threadsById?: Map<string, any[]> }} [options]
  */
 export async function attachPullRequestLastCommitTimes(
   config,
   pullRequests,
-  groupMemberIds = null,
+  membersByPr = new Map(),
   options = {},
 ) {
-  const memberIds = groupMemberIds instanceof Set
-    ? groupMemberIds
-    : new Set(groupMemberIds ?? []);
   const captureWaitingForAuthorVote = options.captureWaitingForAuthorVote === true;
   const currentUserId = normalizePlainText(options.currentUserId);
 
@@ -2417,6 +2521,10 @@ export async function attachPullRequestLastCommitTimes(
 
         const next = { ...pullRequest };
 
+        if (detail.lastMergeSourceCommit?.commitId) {
+          next.lastMergeSourceCommit = detail.lastMergeSourceCommit;
+        }
+
         if (typeof detail.description === "string") {
           next.description = detail.description;
         }
@@ -2426,13 +2534,16 @@ export async function attachPullRequestLastCommitTimes(
         }
 
         try {
-          const threads = await fetchGitPullRequestThreads(config, project, repo, prId);
+          const threads = options.threadsById
+            ? options.threadsById.get(String(prId)) ?? []
+            : await fetchGitPullRequestThreads(config, project, repo, prId);
           const publishedFromDraftAt = resolveLatestPublishedFromDraftAt(threads);
 
           if (publishedFromDraftAt) {
             next.publishedFromDraftAt = publishedFromDraftAt;
           }
 
+          const memberIds = membersByPr.get(prId) ?? new Set();
           if (memberIds.size > 0) {
             const lastGroupCommentAt = resolveLatestGroupMemberComment(threads, memberIds);
 
@@ -2719,28 +2830,6 @@ function membershipCacheKey(config, userId) {
   ].join("|");
 }
 
-function getCachedReviewerGroups(config, userId) {
-  const entry = reviewerGroupsCache.get(membershipCacheKey(config, userId));
-
-  if (!entry) {
-    return null;
-  }
-
-  if (Date.now() - entry.updatedAt > REVIEWER_GROUPS_CACHE_TTL_MS) {
-    reviewerGroupsCache.delete(membershipCacheKey(config, userId));
-    return null;
-  }
-
-  return entry.groups;
-}
-
-function setCachedReviewerGroups(config, userId, groups) {
-  reviewerGroupsCache.set(membershipCacheKey(config, userId), {
-    groups,
-    updatedAt: Date.now(),
-  });
-}
-
 /**
  * На части Azure DevOps Server endpoint identities чувствителен к пути/регистру.
  * Сначала пробуем рабочий для пользователя вариант `/_apis/identities`.
@@ -2783,23 +2872,21 @@ async function fetchIdentityMembershipDescriptors(config, userId) {
     "api-version": resolveApiVersion(config),
   });
 
-  let data;
-
-  try {
-    data = await adoFetchIdentitiesApi(config, query);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Identities memberships: ${message}`);
+  const data = await adoFetchIdentitiesApi(config, query);
+  const identities = Array.isArray(data?.value) ? data.value : [];
+  if (!identities.some((identity) => Array.isArray(identity?.memberOf))) {
+    throw new Error("Azure DevOps не вернул список групп пользователя.");
   }
 
-  const identities = Array.isArray(data?.value) ? data.value : [];
   const descriptors = new Set();
 
   for (const identity of identities) {
     const memberOf = Array.isArray(identity?.memberOf) ? identity.memberOf : [];
 
     for (const entry of memberOf) {
-      const candidates = getDescriptorCandidates(entry);
+      const candidates = entry?.identityType && entry?.identifier
+        ? [`${entry.identityType};${entry.identifier}`]
+        : getDescriptorCandidates(entry);
 
       for (const descriptor of candidates) {
         descriptors.add(descriptor);
@@ -2833,8 +2920,10 @@ async function resolveIdentityDescriptors(config, descriptors) {
   }
 
   for (const [field, values] of grouped.entries()) {
-    for (let offset = 0; offset < values.length; offset += IDENTITY_BATCH_SIZE) {
-      const batch = values.slice(offset, offset + IDENTITY_BATCH_SIZE);
+    // Длинные дескрипторы групп могут превысить лимит строки запроса IIS.
+    const batchSize = field === "identityIds" ? IDENTITY_BATCH_SIZE : 10;
+    for (let offset = 0; offset < values.length; offset += batchSize) {
+      const batch = values.slice(offset, offset + batchSize);
 
       if (batch.length === 0) {
         continue;
@@ -2888,85 +2977,49 @@ function normalizeConfiguredGroupIds(config) {
 }
 
 /**
- * Возвращает группы пользователя, релевантные для reviewer picker:
- * это memberships из `Identities API`, отфильтрованные до TeamProject group identities.
+ * Группы пользователя сохраняем отдельно от ручного выбора. Кэш должен
+ * переживать остановки service worker и не вызывать обновление adoConfig.
  *
  * @param {import("./ado-config.mjs").DEFAULT_ADO_CONFIG} config
  * @param {string | null} [currentUserId]
- * @returns {Promise<{ groups: Array<{
- *   id: string,
- *   name: string,
- *   uniqueName: string,
- *   description: string,
- *   scopeName: string,
- *   scopeType: string,
- *   schemaClassName: string,
- *   securityGroupKind: string,
- *   descriptor: string,
- *   isContainer: boolean,
- *   isActive: boolean,
- * }>, mode: "membership" | "cache" | "empty" | "error", note?: string, error?: Error }>}
+ * @param {boolean} [forceRefresh]
+ * @returns {Promise<{ groups: Array<{id: string, name: string}>, mode: "membership" | "cache" | "empty" | "error", error?: Error }>}
  */
-export async function fetchMyReviewerGroupsWithDiagnostics(config, currentUserId = null) {
-  let userId = currentUserId ? String(currentUserId) : "";
-
-  if (!userId) {
-    const identity = await fetchConnectionIdentity(config);
-    userId = identity.id;
-  }
-
-  const cached = getCachedReviewerGroups(config, userId);
-
-  if (cached) {
-    return {
-      groups: cached,
-      mode: "cache",
-    };
-  }
-
+export async function fetchMyReviewerGroupsWithDiagnostics(config, currentUserId = null, forceRefresh = false) {
   try {
-    const descriptors = await fetchIdentityMembershipDescriptors(config, userId);
-
-    if (descriptors.length === 0) {
-      return {
-        groups: [],
-        mode: "empty",
-        note: "Memberships пользователя не найдены в Identities API.",
-      };
+    const userId = currentUserId || (await fetchConnectionIdentity(config)).id;
+    const key = membershipCacheKey(config, userId);
+    if (!forceRefresh) {
+      const stored = await chrome.storage.local.get(REVIEWER_GROUPS_CACHE_KEY);
+      const cached = stored[REVIEWER_GROUPS_CACHE_KEY];
+      if (cached?.key === key && Array.isArray(cached.groups)
+        && Date.now() - cached.updatedAt < REVIEWER_GROUPS_CACHE_TTL_MS) {
+        return { groups: cached.groups, mode: "cache" };
+      }
     }
 
+    const descriptors = await fetchIdentityMembershipDescriptors(config, userId);
     const identities = await resolveIdentityDescriptors(config, descriptors);
+    if (descriptors.length && !identities.length) {
+      throw new Error("Azure DevOps не вернул данные о группах пользователя.");
+    }
+
     const groups = sortIdentityGroups(
       dedupeIdentityGroups(
         identities
           .map((identity) => mapIdentityGroup(identity))
-          .filter((group) => isLikelyReviewerGroup(group)),
+          .filter((group) => isLikelyReviewerGroup(group) && group.isActive),
       ),
-    );
+    ).map(({ id, name }) => ({ id, name }));
 
-    if (groups.length === 0) {
-      return {
-        groups: [],
-        mode: "empty",
-        note: "Memberships получены, но reviewer-группы среди них не выделены.",
-      };
-    }
-
-    setCachedReviewerGroups(config, userId, groups);
-
-    return {
-      groups,
-      mode: "membership",
-    };
+    await chrome.storage.local.set({
+      [REVIEWER_GROUPS_CACHE_KEY]: { key, groups, updatedAt: Date.now() },
+    });
+    return { groups, mode: groups.length ? "membership" : "empty" };
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
     logAdoError("fetchMyReviewerGroupsWithDiagnostics", err);
-
-    return {
-      groups: [],
-      mode: "error",
-      error: err,
-    };
+    return { groups: [], mode: "error", error: err };
   }
 }
 
@@ -3116,7 +3169,7 @@ export function getExtensionReviewerContext(config, myId) {
   if (selectedGroupIds.length > 0) {
     return {
       allowedReviewerIds: [currentUserId, ...selectedGroupIds],
-      matchedSectionTitle: "Выбранные reviewer-группы",
+      matchedSectionTitle: config.reviewerGroupMode === "auto" ? "Мои группы" : "Выбранные группы",
     };
   }
 
@@ -3491,6 +3544,7 @@ export function mapPullRequestToItem(pr, config) {
     title,
     author,
     creatorId: normalizePlainText(pr?.createdBy?.id ?? pr?.createdBy?.Id),
+    sourceCommitId: normalizePlainText(pr?.lastMergeSourceCommit?.commitId ?? pr?.lastMergeSourceCommit?.CommitId),
     avatarUrl,
     createdAt,
     updatedAt,

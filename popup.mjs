@@ -18,7 +18,6 @@ import {
 
 const STORAGE_KEY = "prState";
 const UPDATE_STATE_KEY = "prUpdateState";
-const ADO_CONFIG_KEY = "adoConfig";
 const ACTIVE_TAB_KEY = "popupActiveTab";
 const REFRESH_MESSAGE_TYPE = "manual-refresh";
 const SYNC_BADGE_MESSAGE_TYPE = "sync-badge";
@@ -85,7 +84,6 @@ let transientMessageTimer = null;
 const approvingPullRequestIds = new Set();
 let currentState = { ...DEFAULT_STATE };
 let updateState = { hasUpdate: false, latestVersion: "" };
-let hasConfiguredGroups = false;
 /** @type {"review" | "my"} */
 let activeTab = TAB_REVIEW;
 /** @type {any[]} */
@@ -118,7 +116,6 @@ async function init() {
   applyPopupMaxHeight();
   currentState = await loadState();
   updateState = await loadUpdateState();
-  hasConfiguredGroups = await loadHasConfiguredGroups();
   activeTab = await loadActiveTab();
   render();
   void chrome.runtime.sendMessage({ type: SYNC_BADGE_MESSAGE_TYPE }).catch(() => {});
@@ -151,10 +148,6 @@ async function init() {
       };
       resetMyCompletedState();
       resetImRemindersState();
-    }
-
-    if (changes[ADO_CONFIG_KEY]) {
-      hasConfiguredGroups = hasAnyConfiguredGroups(changes[ADO_CONFIG_KEY].newValue);
     }
 
     if (changes[UPDATE_STATE_KEY]) {
@@ -304,7 +297,7 @@ function render() {
         ? (myCompletedError || "Нет ваших активных pull requests")
         : "Нет pull requests для ревью";
     }
-    emptySetupHint?.classList.toggle("hidden", isMyTab || hasConfiguredGroups);
+    emptySetupHint?.classList.toggle("hidden", isMyTab || !currentState.noReviewerGroups || hasError);
     return;
   }
 
@@ -515,23 +508,6 @@ function renderUpdateChip() {
 
   updateChip.classList.toggle("hidden", !isVisible);
   updateChip.textContent = isVisible ? `Новая версия - ${latestVersion}` : "";
-}
-
-async function loadHasConfiguredGroups() {
-  const stored = await chrome.storage.local.get(ADO_CONFIG_KEY);
-  return hasAnyConfiguredGroups(stored[ADO_CONFIG_KEY]);
-}
-
-function hasAnyConfiguredGroups(config) {
-  if (!config || typeof config !== "object") {
-    return false;
-  }
-
-  const selectedGroupIds = Array.isArray(config.selectedGroupIds)
-    ? config.selectedGroupIds
-    : [];
-
-  return selectedGroupIds.some((id) => String(id ?? "").trim());
 }
 
 async function refreshNow() {

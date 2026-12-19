@@ -9,13 +9,16 @@ import {
   attachPullRequestLastCommitTimes,
   attachWaitingForAuthorImUsernames,
   fetchConnectionIdentity,
+  fetchMyReviewerGroupsWithDiagnostics,
   filterMyPullRequests,
   filterPullRequestsForExtension,
+  getCommentActivity,
   getExtensionReviewerContext,
   listActivePullRequestsByCreator,
   listActivePullRequestsForAllowedReviewers,
   listCompletedPullRequestsByCreator,
   listPullRequestImReminders,
+  loadPullRequestThreadsById,
   logAdoError,
   mapPullRequestToItem,
   MY_TAB_CREATOR_OVERRIDE_ID,
@@ -36,6 +39,7 @@ import {
 const ALARM_NAME = "refresh-pull-requests";
 const CHECK_INTERVAL_MINUTES = 10;
 const REFRESH_MESSAGE_TYPE = "manual-refresh";
+const TEST_NOTIFICATION_MESSAGE_TYPE = "test-notification";
 const SYNC_BADGE_MESSAGE_TYPE = "sync-badge";
 const APPROVE_MESSAGE_TYPE = "approve-pull-request";
 const LOAD_MY_COMPLETED_MESSAGE_TYPE = "load-my-completed-pull-requests";
@@ -43,6 +47,7 @@ const LOAD_PR_IM_REMINDERS_MESSAGE_TYPE = "load-pr-im-reminders";
 const FILL_IM_CONTRIBUTE_MESSAGE_TYPE = "fill-im-contribute-draft";
 const MY_COMPLETED_PAGE_SIZE = 10;
 const STORAGE_KEY = "prState";
+const NOTIFICATION_PREFIX = "pr-notify:";
 const UPDATE_STATE_KEY = "prUpdateState";
 const GITHUB_MANIFEST_URL = "https://raw.githubusercontent.com/konstantin-kuzin/pr-notify/main/manifest.json";
 const APPROVE_REFRESH_TIMEOUT_MS = 15_000;
@@ -50,6 +55,8 @@ const APPROVE_REFRESH_INTERVAL_MS = 2_000;
 const IM_COMPOSER_READY_TIMEOUT_MS = 90_000;
 const IM_COMPOSER_POLL_MS = 400;
 const IM_COMPOSER_SETTLE_MS = 500;
+let configRevision = 0;
+let refreshQueue = Promise.resolve();
 
 const DEFAULT_STATE = {
   items: [],
@@ -63,7 +70,20 @@ const DEFAULT_STATE = {
   lastTrigger: null,
   lastError: null,
   previousItemIds: [],
+  notificationActivity: {},
 };
+
+chrome.notifications.onClicked.addListener((id) => {
+  if (id.startsWith(NOTIFICATION_PREFIX)) {
+    void openNotificationPullRequest(id).catch((error) => logAdoError("notification click", error));
+  }
+});
+
+chrome.notifications.onClosed.addListener((id) => {
+  if (id.startsWith(NOTIFICATION_PREFIX)) {
+    void chrome.storage.local.remove(id);
+  }
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   void bootstrap({ refresh: true, trigger: "install" });
@@ -87,6 +107,8 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 
   if (changes[ADO_CONFIG_KEY]) {
+    configRevision += 1;
+    refreshQueue = Promise.resolve();
     void refreshPullRequests("config-change");
   }
 
@@ -96,6 +118,13 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === TEST_NOTIFICATION_MESSAGE_TYPE) {
+    void showTestNotification()
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message?.type === SYNC_BADGE_MESSAGE_TYPE) {
     void restoreBadgeFromState()
       .then(() => {
@@ -235,7 +264,17 @@ async function ensureAlarm() {
   });
 }
 
-async function refreshPullRequests(trigger) {
+// Параллельные ручная и фоновая проверки не должны дважды отправить одно событие.
+function refreshPullRequests(trigger) {
+  const revision = configRevision;
+  const result = refreshQueue.then(() => revision === configRevision
+    ? runPullRequestRefresh(trigger, revision)
+    : getStoredState());
+  refreshQueue = result.catch(() => {});
+  return result;
+}
+
+async function runPullRequestRefresh(trigger, revision) {
   const previousState = await getStoredState();
   const checkedAt = new Date().toISOString();
   const config = await loadAdoConfig();
@@ -260,21 +299,36 @@ async function refreshPullRequests(trigger) {
     const identity = await fetchConnectionIdentity(config);
     // TEMP: вкладка My показывает PR тестового пользователя, не текущего.
     const myCreatorId = MY_TAB_CREATOR_OVERRIDE_ID || identity.id;
-    const { allowedReviewerIds } = getExtensionReviewerContext(config, identity.id);
+    let reviewConfig = config;
+    if (config.reviewerGroupMode === "auto") {
+      const result = await fetchMyReviewerGroupsWithDiagnostics(config, identity.id, trigger === "manual");
+      if (result.mode === "error") {
+        throw new Error(`Не удалось определить мои группы. ${result.error.message}`);
+      }
+
+      reviewConfig = { ...config, selectedGroupIds: result.groups.map((group) => group.id) };
+    }
+
+    const { allowedReviewerIds } = getExtensionReviewerContext(reviewConfig, identity.id);
     const [rawPullRequests, rawMyPullRequests] = await Promise.all([
-      listActivePullRequestsForAllowedReviewers(config, allowedReviewerIds),
+      listActivePullRequestsForAllowedReviewers(reviewConfig, allowedReviewerIds),
       listActivePullRequestsByCreator(config, myCreatorId),
     ]);
     const { filtered, waitingForAuthor, approved } = await filterPullRequestsForExtension(
-      config,
+      reviewConfig,
       rawPullRequests,
       identity.id,
     );
     const myFiltered = filterMyPullRequests(rawMyPullRequests);
-    const groupMemberIds = await resolveConfiguredGroupMemberIds(config);
+    const reviewPrs = [...filtered, ...waitingForAuthor, ...approved];
+    const [membersByPr, threadsById] = await Promise.all([
+      resolveConfiguredGroupMemberIds(reviewConfig, [...filtered, ...waitingForAuthor]),
+      loadPullRequestThreadsById(config, [...myFiltered, ...reviewPrs]),
+    ]);
     const [enrichedPullRequests, enrichedWaitingForAuthor] = await Promise.all([
-      attachPullRequestLastCommitTimes(config, filtered, groupMemberIds),
-      attachPullRequestLastCommitTimes(config, waitingForAuthor, groupMemberIds, {
+      attachPullRequestLastCommitTimes(config, filtered, membersByPr, { threadsById }),
+      attachPullRequestLastCommitTimes(config, waitingForAuthor, membersByPr, {
+        threadsById,
         captureWaitingForAuthorVote: true,
         currentUserId: identity.id,
       }),
@@ -320,8 +374,25 @@ async function refreshPullRequests(trigger) {
       logAdoError("attachWaitingForAuthorImUsernames", error);
     }
 
+    // Пока загружались страницы PR, пользователь мог сменить режим или группы.
+    if (revision !== configRevision) {
+      return getStoredState();
+    }
+
+    const notificationScope = JSON.stringify([config.apiRoot, config.project, config.repositoryId, identity.id]);
+    const notificationActivity = await notifyPullRequestChanges({
+      previousState: previousState.notificationScope && previousState.notificationScope !== notificationScope
+        ? DEFAULT_STATE : previousState,
+      items, waitingForAuthorItems, approvedItems, myItems,
+      reviewPrs, allowedReviewerIds, membersByPr, threadsById, currentUserId: identity.id, revision,
+    });
+    if (revision !== configRevision) {
+      return getStoredState();
+    }
+
     const nextState = {
       items,
+      noReviewerGroups: reviewConfig.selectedGroupIds.length === 0,
       count: countWaitingPullRequests(items),
       waitingForAuthorItems,
       approvedItems,
@@ -332,6 +403,8 @@ async function refreshPullRequests(trigger) {
       lastTrigger: trigger,
       lastError: null,
       previousItemIds: items.map((item) => item.id),
+      notificationScope,
+      notificationActivity,
     };
 
     await saveState(nextState);
@@ -340,16 +413,12 @@ async function refreshPullRequests(trigger) {
       checkedAt: nextState.lastCheckedAt,
     });
 
-    const newItems = items.filter(
-      (item) => !previousState.previousItemIds?.includes(item.id),
-    );
-
-    if (newItems.length > 0) {
-      void showNotification(newItems);
-    }
-
     return nextState;
   } catch (error) {
+    if (revision !== configRevision) {
+      return getStoredState();
+    }
+
     logAdoError("refreshPullRequests", error);
     const nextState = {
       ...previousState,
@@ -504,30 +573,115 @@ async function updateBadge(count, { isError = false, items = [], checkedAt = nul
   }
 }
 
-async function showNotification(newItems) {
-  const count = newItems.length;
-  const title = count === 1
-    ? `Новый pull request`
-    : `Новых pull requests: ${count}`;
+async function notifyPullRequestChanges({
+  previousState, items, waitingForAuthorItems, approvedItems, myItems,
+  reviewPrs, allowedReviewerIds, membersByPr, threadsById, currentUserId, revision,
+}) {
+  const activity = {};
+  const knownIds = new Set(previousState.previousItemIds);
+  const pendingIds = new Set(items.map((item) => item.id));
+  const reviewById = new Map(reviewPrs.map((pr) => [String(pr.pullRequestId), pr]));
+  const allItems = [...myItems, ...items, ...waitingForAuthorItems, ...approvedItems];
+  const uniqueItems = new Map(allItems.map((item) => [item.id, item]));
 
-  const messages = newItems
-    .slice(0, 3)
-    .map((item) => `#${item.id} ${item.title}`);
+  for (const [id, item] of uniqueItems) {
+    if (revision !== configRevision) {
+      break;
+    }
 
-  if (newItems.length > 3) {
-    messages.push(`…и ещё ${newItems.length - 3}`);
+    const previous = previousState.notificationActivity[id];
+    const pr = reviewById.get(id);
+    const { commentIds, newComments, preview, firstReviewAt } = getCommentActivity(
+      threadsById.get(id),
+      previous?.commentIds,
+      { currentUserId, memberIds: membersByPr.get(pr?.pullRequestId), creatorId: item.creatorId },
+    );
+    const hasVote = pr?.reviewers?.some((reviewer) =>
+      allowedReviewerIds.includes(reviewer.id) && Number(reviewer.vote ?? 0) !== 0);
+    const forReview = pr && item.creatorId.toLowerCase() !== currentUserId.toLowerCase();
+    const sourceChanged = previous?.sourceCommitId && item.sourceCommitId
+      ? previous.sourceCommitId !== item.sourceCommitId
+      : Date.parse(item.lastCommitAt) > Date.parse(previous?.lastCommitAt);
+    // Ревью и пуш могли произойти между двумя проверками.
+    const pushed = forReview && sourceChanged
+      && (previous?.reviewed || Date.parse(firstReviewAt) < Date.parse(item.lastCommitAt));
+    const next = {
+      commentIds,
+      reviewed: Boolean(forReview && (previous?.reviewed || hasVote || firstReviewAt)),
+      sourceCommitId: item.sourceCommitId || previous?.sourceCommitId,
+      lastCommitAt: item.lastCommitAt || previous?.lastCommitAt,
+    };
+    activity[id] = next;
+
+    const isNew = pendingIds.has(id) && !knownIds.has(id);
+    const titles = [];
+    if (pushed) {
+      titles.push("Новый пуш после ревью");
+    } else if (isNew) {
+      titles.push(previous?.reviewed ? "PR снова на ревью" : "Новый pull request");
+    }
+    if (newComments) {
+      titles.push(newComments === 1 ? "Новый комментарий" : `Новых комментариев: ${newComments}`);
+    }
+
+    const retry = previous?.retryTitle
+      || (pendingIds.has(id) && previousState.notificationRetryIds?.includes(id) && "Новый pull request");
+    const title = titles.join(" · ") || retry;
+    if (!title) {
+      continue;
+    }
+
+    try {
+      await showNotification(item, title, preview);
+    } catch (error) {
+      logAdoError("chrome.notifications.create", error);
+      if (titles.length) {
+        next.retryTitle = title;
+      }
+    }
   }
 
-  const message = messages.join("\n");
+  return activity;
+}
 
-  await chrome.notifications.create({
-    type: "basic",
-    iconUrl: "icons/icon-128.png",
-    title,
-    message,
-    priority: 1,
-    requireInteraction: false,
-  });
+async function showTestNotification() {
+  const state = await getStoredState();
+  const item = state.items[0] ?? state.myItems[0] ?? state.waitingForAuthorItems[0] ?? state.approvedItems[0];
+  if (!item) {
+    throw new Error("Для проверки нужен хотя бы один активный PR. Обновите список в расширении.");
+  }
+
+  await showNotification(item, "Тест PR Notify", "Это тестовый комментарий. Нажмите, чтобы открыть PR.");
+}
+
+async function showNotification(item, title, preview) {
+  // Ссылка нужна и после остановки service worker или закрытия PR.
+  const id = NOTIFICATION_PREFIX + crypto.randomUUID();
+  await chrome.storage.local.set({ [id]: item.url });
+  try {
+    await chrome.notifications.create(id, {
+      type: "basic",
+      iconUrl: "icons/icon-128.png",
+      title: preview ? `#${item.id} · ${title}` : title,
+      message: preview || `#${item.id} ${item.title}`,
+      ...(preview ? { contextMessage: item.title } : {}),
+      priority: 1,
+      requireInteraction: false,
+    });
+  } catch (error) {
+    await chrome.storage.local.remove(id);
+    throw error;
+  }
+}
+
+async function openNotificationPullRequest(id) {
+  const stored = await chrome.storage.local.get(id);
+  const url = stored[id];
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+    await chrome.tabs.create({ url });
+    await chrome.notifications.clear(id);
+    await chrome.storage.local.remove(id);
+  }
 }
 
 async function approvePullRequest(pullRequestId) {

@@ -17,6 +17,8 @@ export const DEFAULT_ADO_CONFIG = {
    */
   authMode: "session",
   pat: "",
+  /** auto — группы из ADO, manual — сохранённый список. */
+  reviewerGroupMode: "auto",
   /** Выбранные reviewer-группы пользователя (identity ids). */
   selectedGroupIds: [],
   /**
@@ -29,10 +31,15 @@ export async function loadAdoConfig() {
   const stored = await chrome.storage.local.get(ADO_CONFIG_KEY);
   const partial = stored[ADO_CONFIG_KEY] ?? {};
   const raw = { ...DEFAULT_ADO_CONFIG, ...partial };
+  const selectedGroupIds = normalizeSelectedIds(partial.selectedGroupIds);
+  // До появления переключателя непустой список означал ручной выбор.
+  const manual = partial.reviewerGroupMode === "manual"
+    || (partial.reviewerGroupMode == null && selectedGroupIds.length > 0);
 
   return {
     ...raw,
-    selectedGroupIds: normalizeSelectedIds(partial.selectedGroupIds),
+    reviewerGroupMode: manual && selectedGroupIds.length ? "manual" : "auto",
+    selectedGroupIds,
     selectedGroupLabels: normalizeSelectedGroupLabels(raw.selectedGroupLabels),
   };
 }
@@ -116,4 +123,42 @@ function isPlausibleApiVersion(ver) {
 
 export function normalizeApiRoot(apiRoot) {
   return String(apiRoot ?? "").replace(/\/+$/, "");
+}
+
+export function formatRepositoryUrl({ apiRoot, project, repositoryId }) {
+  return `${normalizeApiRoot(apiRoot)}/${encodeURIComponent(project)}/_git/${encodeURIComponent(repositoryId)}`;
+}
+
+export function parseRepositoryUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) {
+      return null;
+    }
+
+    const parts = url.pathname.slice(1).split("/");
+    const gitIndex = parts.findIndex((part) => part.toLowerCase() === "_git");
+    if (gitIndex < 2 || !parts[gitIndex + 1]) {
+      return null;
+    }
+
+    const root = parts.slice(0, gitIndex - 1);
+    const isCloud = url.hostname === "dev.azure.com";
+    if (isCloud ? root.length !== 1 : root[0].toLowerCase() === "tfs" && root.length < 2) {
+      return null;
+    }
+
+    const names = parts.slice(0, gitIndex + 2).map(decodeURIComponent);
+    if (names.some((name) => !name.trim() || /[\/\\\x00-\x1f]/.test(name))) {
+      return null;
+    }
+
+    return {
+      apiRoot: `${url.origin}/${root.join("/")}`,
+      project: names[gitIndex - 1],
+      repositoryId: names[gitIndex + 1],
+    };
+  } catch {
+    return null;
+  }
 }

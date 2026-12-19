@@ -12,50 +12,63 @@
 
       <form id="options-form" class="options__form">
         <label class="options__field">
-          <span class="options__label">Коллекция</span>
+          <span class="options__label">Ссылка на репозиторий</span>
           <input
             class="options__input"
-            id="api-root"
-            name="apiRoot"
+            id="repository-url"
+            name="repositoryUrl"
             type="url"
             autocomplete="off"
-            placeholder="https://…/tfs/DefaultCollection"
+            placeholder="https://hqrndtfs.avp.ru/tfs/DefaultCollection/Monorepo/_git/Monorepo"
             required
           >
-
-          <span class="options__hint">Формат: https://<сервер>/tfs/<имя_коллекции>. Для dev.azure.com: <code>https://dev.azure.com/<org></code></span>
-        </label>
-
-        <label class="options__field">
-          <span class="options__label">Проект</span>
-          <input class="options__input" id="project" name="project" type="text" required>
-          <span class="options__hint">Например, Monorepo</span>
-        </label>
-
-        <label class="options__field">
-          <span class="options__label">Репозиторий (имя или GUID)</span>
-          <input class="options__input" id="repository-id" name="repositoryId" type="text" required>
-          <span class="options__hint">Например, опять же, Monorepo</span>
+          <span class="options__hint">Откройте репозиторий или PR в Azure DevOps и скопируйте ссылку из адресной строки.</span>
         </label>
 
         <fieldset class="options__fieldset" id="groups-block">
-          <legend class="options__fieldset-legend">Reviewer-группы для отслеживания PR</legend>
-          <div class="options__groups-search-row">
-            <input
-              class="options__input"
-              id="groups-filter"
-              type="search"
-              autocomplete="off"
-              placeholder="Полное название группы, например, Hexa UI Design Review"
-              aria-label="Поиск reviewer-группы по полному названию"
-            >
-            <button class="options__button options__button--secondary" type="button" id="groups-reload">
-              Найти группы
-            </button>
+          <legend class="options__fieldset-legend">Группы для ревью</legend>
+          <p class="options__hint options__hint--fieldset">В обоих режимах вы также увидите PR, назначенные вам лично.</p>
+          <label class="options__mode">
+            <input type="radio" name="reviewerGroupMode" value="auto" checked>
+            <span>Мои группы
+              <span class="options__hint">PR Notify автоматически найдёт группы, в которые вы входите в Azure DevOps.</span>
+            </span>
+          </label>
+          <label class="options__mode">
+            <input type="radio" name="reviewerGroupMode" value="manual">
+            <span>Выбранные группы
+              <span class="options__hint">Отслеживать только группы из вашего списка.</span>
+            </span>
+          </label>
+          <div id="manual-groups" hidden>
+            <div class="options__groups-search-row">
+              <input
+                class="options__input"
+                id="groups-filter"
+                type="search"
+                autocomplete="off"
+                placeholder="Название группы, например Hexa UI Design Review"
+                aria-label="Поиск группы по названию"
+              >
+              <button class="options__button options__button--secondary" type="button" id="groups-reload">
+                Найти группы
+              </button>
+            </div>
+            <p class="options__groups-status" id="groups-status" role="status"></p>
+            <div class="options__groups-list" id="groups-list" role="list"></div>
           </div>
-          <p class="options__groups-status" id="groups-status" role="status"></p>
-          <div class="options__groups-list" id="groups-list" role="list"></div>
         </fieldset>
+
+        <!--
+        <fieldset class="options__fieldset">
+          <legend class="options__fieldset-legend">Уведомления</legend>
+          <p class="options__hint options__hint--fieldset">Тестовый баннер откроет один из активных PR. Комментарий в Azure DevOps не появится.</p>
+          <div class="options__actions">
+            <button class="options__button options__button--secondary" id="test-notification" type="button">Проверить уведомления</button>
+            <span class="options__status" id="notification-status" role="status"></span>
+          </div>
+        </fieldset>
+        -->
 
         <div class="options__actions">
           <button class="options__button" type="submit">Сохранить</button>

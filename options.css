@@ -108,12 +108,29 @@ body {
   margin: 0 0 10px;
 }
 
+.options__mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  cursor: pointer;
+}
+
+.options__mode input {
+  margin: 4px 0 0;
+  accent-color: var(--accent);
+}
+
+.options__mode .options__hint {
+  display: block;
+}
+
 .options__groups-search-row {
   display: flex;
   flex-direction: row;
   align-items: stretch;
   gap: 8px;
-  margin-bottom: 8px;
+  margin: 12px 0 8px;
 }
 
 .options__groups-search-row .options__input {

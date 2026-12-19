@@ -1,81 +1,52 @@
 import {
   ADO_CONFIG_KEY,
-  DEFAULT_ADO_CONFIG,
+  formatRepositoryUrl,
   loadAdoConfig,
+  parseRepositoryUrl,
   validateAdoConfig,
 } from "./ado-config.mjs";
 import { compareNamesWithNumbers, searchReviewerGroupsByName } from "./ado-api.mjs";
 
-/** Interval in milliseconds (10 minutes default) */
-const DEFAULT_REFRESH_INTERVAL = 600000; // 10 minutes * 60 seconds * 1000 ms
-
 const form = document.querySelector("#options-form");
-const apiRootInput = document.querySelector("#api-root");
-const projectInput = document.querySelector("#project");
-const repositoryIdInput = document.querySelector("#repository-id");
+const repositoryUrlInput = document.querySelector("#repository-url");
+const groupMode = form.elements.namedItem("reviewerGroupMode");
+const manualGroups = document.querySelector("#manual-groups");
 const groupsFilterInput = document.querySelector("#groups-filter");
 const groupsReloadButton = document.querySelector("#groups-reload");
 const groupsStatus = document.querySelector("#groups-status");
 const groupsList = document.querySelector("#groups-list");
 const saveStatus = document.querySelector("#save-status");
+const testNotificationButton = document.querySelector("#test-notification");
+const notificationStatus = document.querySelector("#notification-status");
 
-let refreshIntervalTimer = null;
+let groupDraft;
 let groupsStatusLead = "";
 let groupsStatusIsError = false;
-
-function setRefreshInterval(intervalMs, initialLoad = false) {
-  // Clear existing timer to prevent multiple intervals running concurrently
-  if (refreshIntervalTimer !== null) {
-    clearInterval(refreshIntervalTimer);
-  }
-
-  // Set up the new interval
-  refreshIntervalTimer = setInterval(() => {
-    console.log("PR Notify: Auto-refresh triggered.");
-    saveStatus.textContent = "Список PR обновляется автоматически...";
-    saveStatus.className = "options__status"; 
-
-    // Call a dedicated refresh function which encapsulates API fetching and UI updates
-    refreshPrList(initialLoad);
-  }, intervalMs);
-}
-
-async function refreshPrList(initialLoad = false) {
-    const config = await loadAdoConfig();
-    if (!config.apiRoot || !config.project || !config.repositoryId) {
-        console.warn("Cannot refresh PR list: Missing required configuration details.");
-        return;
-    }
-
-    // Perform the actual API fetching and merging logic here (similar to searchAndRememberGroups, 
-    // but focused on refreshing the displayed list).
-    // For simplicity in this edit, we'll simulate success by just updating status/list.
-    try {
-        const result = await searchReviewerGroupsByName(config, ""); // Empty filter for general refresh
-        
-        // Simulate successful API call and data processing
-        await chrome.storage.local.set({
-            [ADO_CONFIG_KEY]: { ...config, lastRefreshTime: Date.now() } 
-        });
-
-        const next = await loadAdoConfig();
-        renderRememberedGroups(next); // Update the UI list
-        paintGroupsStatus();
-
-    } catch (e) {
-        console.error("Failed to refresh PR list:", e);
-        saveStatus.textContent = "Ошибка при обновлении списка PR.";
-        saveStatus.classList.add("options__status--err");
-    }
-}
 
 void init();
 
 async function init() {
   const config = await loadAdoConfig();
-  apiRootInput.value = config.apiRoot ?? DEFAULT_ADO_CONFIG.apiRoot;
-  projectInput.value = config.project ?? DEFAULT_ADO_CONFIG.project;
-  repositoryIdInput.value = config.repositoryId ?? DEFAULT_ADO_CONFIG.repositoryId;
+  repositoryUrlInput.value = formatRepositoryUrl(config);
+  repositoryUrlInput.addEventListener("input", () => {
+    repositoryUrlInput.setCustomValidity("");
+    saveStatus.textContent = "";
+  });
+
+  groupDraft = {
+    selectedGroupIds: config.selectedGroupIds,
+    selectedGroupLabels: config.selectedGroupLabels,
+  };
+  groupMode.value = config.reviewerGroupMode;
+  manualGroups.hidden = groupMode.value !== "manual";
+  for (const radio of groupMode) {
+    radio.addEventListener("change", () => {
+      manualGroups.hidden = groupMode.value !== "manual";
+      saveStatus.textContent = "";
+      groupsStatusLead = "";
+      paintGroupsStatus();
+    });
+  }
 
   groupsReloadButton.addEventListener("click", () => {
     void searchAndRememberGroups();
@@ -87,6 +58,22 @@ async function init() {
     }
   });
 
+  testNotificationButton?.addEventListener("click", async () => {
+    testNotificationButton.disabled = true;
+    notificationStatus.textContent = "";
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "test-notification" });
+      if (!result?.ok) {
+        throw new Error(result?.error || "Не удалось создать уведомление.");
+      }
+      notificationStatus.textContent = "Chrome принял уведомление. Если баннер не появился, проверьте настройки уведомлений в системе.";
+    } catch (error) {
+      notificationStatus.textContent = error.message;
+    } finally {
+      testNotificationButton.disabled = false;
+    }
+  });
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     void handleSubmit();
@@ -94,24 +81,19 @@ async function init() {
 
   groupsStatusLead = "";
   groupsStatusIsError = false;
-  renderRememberedGroups(config);
+  renderRememberedGroups(groupDraft);
   paintGroupsStatus();
-
-  // Set up periodic refresh timer (default 10 minutes)
-  const configForInterval = await loadAdoConfig();
-  const intervalMs = configForInterval.refreshIntervalMs || DEFAULT_REFRESH_INTERVAL;
-  setRefreshInterval(intervalMs, true);
 }
 
 async function buildConfigForApi() {
-  const stored = await loadAdoConfig();
+  const connection = parseRepositoryUrl(repositoryUrlInput.value);
+  if (!connection) {
+    repositoryUrlInput.setCustomValidity("Вставьте HTTPS-ссылку на репозиторий Azure DevOps с /_git/ в адресе.");
+    repositoryUrlInput.reportValidity();
+    return null;
+  }
 
-  return {
-    ...stored,
-    apiRoot: apiRootInput.value.trim(),
-    project: projectInput.value.trim(),
-    repositoryId: repositoryIdInput.value.trim(),
-  };
+  return { ...await loadAdoConfig(), ...connection };
 }
 
 function paintGroupsStatus() {
@@ -122,10 +104,8 @@ function paintGroupsStatus() {
 /**
  * @param {{ id: string, name?: string }[]} foundGroups
  */
-async function mergeFoundGroupsIntoStorage(foundGroups) {
-  const stored = await loadAdoConfig();
-  const ids = [...stored.selectedGroupIds];
-  const labels = { ...stored.selectedGroupLabels };
+function mergeFoundGroups(foundGroups) {
+  const { selectedGroupIds: ids, selectedGroupLabels: labels } = groupDraft;
   let addedCount = 0;
 
   for (const group of foundGroups) {
@@ -144,34 +124,20 @@ async function mergeFoundGroupsIntoStorage(foundGroups) {
     labels[id] = name || labels[id] || id;
   }
 
-  await chrome.storage.local.set({
-    [ADO_CONFIG_KEY]: { ...stored, selectedGroupIds: ids, selectedGroupLabels: labels },
-  });
-
   return addedCount;
 }
 
-/**
- * @param {string} id
- */
-async function removeRememberedGroup(id) {
-  const sid = String(id);
-  const stored = await loadAdoConfig();
-  const ids = stored.selectedGroupIds.filter((x) => String(x) !== sid);
-  const labels = { ...stored.selectedGroupLabels };
-  delete labels[sid];
-
-  await chrome.storage.local.set({
-    [ADO_CONFIG_KEY]: { ...stored, selectedGroupIds: ids, selectedGroupLabels: labels },
-  });
-
-  const next = await loadAdoConfig();
-  renderRememberedGroups(next);
+function removeRememberedGroup(id) {
+  groupDraft.selectedGroupIds = groupDraft.selectedGroupIds.filter((groupId) => groupId !== id);
+  delete groupDraft.selectedGroupLabels[id];
+  saveStatus.textContent = "";
+  groupsStatusLead = "";
+  renderRememberedGroups(groupDraft);
   paintGroupsStatus();
 }
 
 /**
- * @param {Awaited<ReturnType<typeof loadAdoConfig>>} config
+ * @param {{ selectedGroupIds: string[], selectedGroupLabels: Record<string, string> }} config
  */
 function renderRememberedGroups(config) {
   groupsList.textContent = "";
@@ -226,7 +192,7 @@ function createRememberedRow(id, labels) {
   removeButton.setAttribute("aria-label", "Удалить группу из списка");
   removeButton.textContent = "×";
   removeButton.addEventListener("click", () => {
-    void removeRememberedGroup(id);
+    removeRememberedGroup(id);
   });
 
   row.append(nameWrap, removeButton);
@@ -234,14 +200,26 @@ function createRememberedRow(id, labels) {
 }
 
 async function searchAndRememberGroups() {
-  groupsStatusLead = "Поиск reviewer-групп…";
+  if (groupsReloadButton.disabled || manualGroups.hidden) {
+    return;
+  }
+  groupsReloadButton.disabled = true;
+  saveStatus.textContent = "";
+  groupsStatusLead = "Поиск групп…";
   groupsStatusIsError = false;
   paintGroupsStatus();
 
   const config = await buildConfigForApi();
+  if (!config) {
+    groupsReloadButton.disabled = false;
+    groupsStatusLead = "";
+    paintGroupsStatus();
+    return;
+  }
   const errors = validateAdoConfig(config);
 
   if (errors.length > 0) {
+    groupsReloadButton.disabled = false;
     groupsStatusLead = errors.join(" ");
     groupsStatusIsError = true;
     paintGroupsStatus();
@@ -249,6 +227,10 @@ async function searchAndRememberGroups() {
   }
 
   const result = await searchReviewerGroupsByName(config, groupsFilterInput.value);
+  groupsReloadButton.disabled = false;
+  if (manualGroups.hidden) {
+    return;
+  }
 
   if (result.mode === "error") {
     groupsStatusLead = `Ошибка загрузки групп: ${result.error?.message ?? "неизвестно"}.`;
@@ -257,8 +239,7 @@ async function searchAndRememberGroups() {
     return;
   }
 
-  const added = await mergeFoundGroupsIntoStorage(result.groups);
-  const next = await loadAdoConfig();
+  const added = mergeFoundGroups(result.groups);
 
   groupsStatusLead = result.note ?? "";
 
@@ -269,7 +250,7 @@ async function searchAndRememberGroups() {
   }
 
   groupsStatusIsError = false;
-  renderRememberedGroups(next);
+  renderRememberedGroups(groupDraft);
   paintGroupsStatus();
 }
 
@@ -277,15 +258,24 @@ async function handleSubmit() {
   saveStatus.textContent = "";
   saveStatus.classList.remove("options__status--ok", "options__status--err");
 
-  const stored = await loadAdoConfig();
+  const config = await buildConfigForApi();
+  if (!config) {
+    return;
+  }
   const merged = {
-    ...stored,
-    apiRoot: apiRootInput.value.trim(),
-    project: projectInput.value.trim(),
-    repositoryId: repositoryIdInput.value.trim(),
+    ...config,
+    ...groupDraft,
+    reviewerGroupMode: groupMode.value,
   };
 
   const errors = validateAdoConfig(merged);
+  if (merged.reviewerGroupMode === "manual") {
+    if (groupsReloadButton.disabled) {
+      errors.push("Дождитесь окончания поиска групп.");
+    } else if (!merged.selectedGroupIds.length) {
+      errors.push("Добавьте хотя бы одну группу или выберите «Мои группы».");
+    }
+  }
 
   if (errors.length > 0) {
     saveStatus.textContent = errors.join(" ");
@@ -293,18 +283,12 @@ async function handleSubmit() {
     return;
   }
 
-await chrome.storage.local.set({
-    [ADO_CONFIG_KEY]: merged,
-});
+  await chrome.storage.local.set({ [ADO_CONFIG_KEY]: merged });
+  repositoryUrlInput.value = formatRepositoryUrl(merged);
+  await requestDevAzureHostPermissionIfNeeded(merged.apiRoot);
 
-await requestDevAzureHostPermissionIfNeeded(merged.apiRoot);
-
-saveStatus.textContent = "Сохранено. Список PR обновится автоматически.";
-saveStatus.classList.add("options__status--ok");
-
-// Restart the background refresh timer with current settings
-const intervalMs = merged.refreshIntervalMs || DEFAULT_REFRESH_INTERVAL;
-setRefreshInterval(intervalMs, false);
+  saveStatus.textContent = "Сохранено. Список PR обновится автоматически.";
+  saveStatus.classList.add("options__status--ok");
 }
 
 async function requestDevAzureHostPermissionIfNeeded(apiRoot) {
